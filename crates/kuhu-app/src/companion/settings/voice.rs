@@ -118,7 +118,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
             .children(cfg!(windows).then(|| {
                 toggle_row(
                     "Use the graphics card",
-                    "Understand speech sooner. This takes about 1 GB of graphics memory.",
+                    "Understand speech sooner. This takes 1 to 2 GB of graphics memory.",
                     s.cfg_snapshot.voice.use_vulkan,
                     "sw-speech-graphics-card",
                     |s: &mut CompanionState| {
@@ -216,7 +216,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         k,
     ));
     let name = s.speech_model.wake_word();
-    let (pointing, called) = if s.speech_model == SpeechModel::TyphoonThai {
+    let (pointing, called) = if s.speech_model.is_typhoon() {
         ("อันนี้คืออะไร", "คู่หู อันนี้คืออะไร")
     } else {
         ("What does this mean?", "Hey KuHu, what does this mean?")

@@ -147,11 +147,11 @@ const TRAILING: &[&str] = &[
     "sil te plait", "sil vous plait", "stp", "svp", "maintenant", "un peu", "pour linstant", "encore", "merci",
 ];
 
-/// Thai commands. "เลือกอ่าน", "ส่วนคำตอบ" and "ปิดใหม่" are what the speech model often writes for the
+/// Thai commands. "เลือกอ่าน", "ส่วนคำตอบ", "ส้นคำตอบ" and "ปิดใหม่" are what the speech models often write for the
 /// words before them.
 const THAI: &[(AppCommand, &[&str])] = &[
     (StopSpeaking, &["เงียบ", "หยุดพูด", "เลิกพูด", "อย่าพูด", "หยุดอ่าน", "เลิกอ่าน", "เลือกอ่านได้แล้ว", "ไม่ต้องอ่านออกเสียง", "ไม่ต้องอ่านให้ฟัง"]),
-    (HideOutput, &["ซ่อนคำตอบ", "ส่วนคำตอบ", "ปิดคำตอบ", "เอาคำตอบออก", "ซ่อนข้อความ", "ส่วนข้อความ", "อ่านจบแล้ว", "อ่านเสร็จแล้ว"]),
+    (HideOutput, &["ซ่อนคำตอบ", "ส่วนคำตอบ", "ส้นคำตอบ", "ปิดคำตอบ", "เอาคำตอบออก", "ซ่อนข้อความ", "ส่วนข้อความ", "อ่านจบแล้ว", "อ่านเสร็จแล้ว"]),
     (StopListening, &["หยุดฟัง", "เลิกฟัง", "ไม่ต้องฟัง", "ปิดไมค์", "ปิดใหม่", "ปิดไมโครโฟน"]),
     (OpenWindow, &["เปิดคู่หู", "เปิดหน้าต่างคู่หู", "เปิดตั้งค่าคู่หู", "เปิดการตั้งค่าคู่หู"]),
 ];
@@ -337,6 +337,7 @@ mod tests {
             ("คู่หู หยุดอ่านได้แล้ว", vec![StopSpeaking]),
             ("เลือกอ่านได้แล้ว", vec![StopSpeaking]),
             ("ซ่อนคำตอบให้หน่อย", vec![HideOutput]),
+            ("ส้นคำตอบ", vec![HideOutput]),
             ("อ่านจบแล้วครับ", vec![HideOutput]),
             ("หยุดอ่านแล้วซ่อนคำตอบด้วย", vec![StopSpeaking, HideOutput]),
             ("หยุดฟังแป๊บนึง", vec![StopListening]),

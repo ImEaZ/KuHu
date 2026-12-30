@@ -345,7 +345,8 @@ fn detect_model_family_and_label(model_path: &Path) -> (SttModelFamily, String) 
     } else if lower.contains("qwen3-asr") {
         (SttModelFamily::Qwen3Asr, "Qwen3-ASR".to_string())
     } else if lower.contains("typhoon-asr") {
-        (SttModelFamily::TyphoonThai, "Typhoon ASR (Thai)".to_string())
+        let label = if lower.contains("1.7b") { "Typhoon ASR 1.7B (Thai)" } else { "Typhoon ASR (Thai)" };
+        (SttModelFamily::TyphoonThai, label.to_string())
     } else if lower.contains("parakeet-ultra") {
         (SttModelFamily::ParakeetUltra, "Parakeet Ultra".to_string())
     } else if lower.contains("nemotron") {
@@ -1087,6 +1088,7 @@ mod tests {
             ("gigaam-v4-e2e-rnnt-Q8_0.gguf", SttModelFamily::GigaAm, "GigaAM v4"),
             ("Qwen3-ASR-0.6B-Q4_K_M.gguf", SttModelFamily::Qwen3Asr, "Qwen3-ASR"),
             ("typhoon-asr-qwen-0.6b-ctx-Q8_0.gguf", SttModelFamily::TyphoonThai, "Typhoon ASR (Thai)"),
+            ("typhoon-asr-qwen-1.7b-ctx-Q4_K_M.gguf", SttModelFamily::TyphoonThai, "Typhoon ASR 1.7B (Thai)"),
             ("parakeet-ultra-Q4_K_M.gguf", SttModelFamily::ParakeetUltra, "Parakeet Ultra"),
             ("parakeet-tdt-0.6b-v3-Q4_K_M.gguf", SttModelFamily::ParakeetNemotron, "Parakeet Streaming"),
             ("moonshine-streaming-medium-Q8_0.gguf", SttModelFamily::MoonshineStreaming, "Moonshine Medium Streaming"),

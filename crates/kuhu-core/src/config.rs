@@ -414,10 +414,11 @@ pub enum SpeechModel {
     WhisperUrdu,
     ParakeetUltra,
     TyphoonThai,
+    TyphoonThaiLarge,
 }
 
 impl SpeechModel {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Cohere2Nano,
         Self::Moonshine,
         Self::GigaAm,
@@ -425,27 +426,34 @@ impl SpeechModel {
         Self::WhisperUrdu,
         Self::ParakeetUltra,
         Self::TyphoonThai,
+        Self::TyphoonThaiLarge,
     ];
     /// Active speech models shown prominently in Voice settings (Cohere 2 Nano is the primary default).
-    pub const PRIMARY: [Self; 6] = [
+    pub const PRIMARY: [Self; 7] = [
         Self::Cohere2Nano,
         Self::GigaAm,
         Self::Qwen3Asr,
         Self::WhisperUrdu,
         Self::ParakeetUltra,
         Self::TyphoonThai,
+        Self::TyphoonThaiLarge,
     ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
 
+    /// Both sizes of the Thai model.
+    pub fn is_typhoon(self) -> bool {
+        matches!(self, Self::TyphoonThai | Self::TyphoonThaiLarge)
+    }
+
     /// The app's name as this model understands it.
     pub fn wake_word(self) -> &'static str {
-        if self == Self::TyphoonThai { "คู่หู" } else { "Hey KuHu" }
+        if self.is_typhoon() { "คู่หู" } else { "Hey KuHu" }
     }
 
     /// What ends a reading aloud, in a language that this model understands.
     pub fn stop_word(self) -> &'static str {
-        if self == Self::TyphoonThai { "เงียบ" } else { "quiet" }
+        if self.is_typhoon() { "เงียบ" } else { "quiet" }
     }
 
     pub fn is_legacy(self) -> bool {
@@ -465,7 +473,7 @@ impl SpeechModel {
         } else if name.contains("parakeet-ultra") {
             Self::ParakeetUltra
         } else if name.contains("typhoon-asr") {
-            Self::TyphoonThai
+            if name.contains("1.7b") { Self::TyphoonThaiLarge } else { Self::TyphoonThai }
         } else if name.contains("moonshine") {
             Self::Moonshine
         } else {
@@ -482,6 +490,7 @@ impl SpeechModel {
             Self::WhisperUrdu => "Whisper Small",
             Self::ParakeetUltra => "Parakeet Ultra",
             Self::TyphoonThai => "Typhoon ASR",
+            Self::TyphoonThaiLarge => "Typhoon ASR 1.7B",
         }
     }
 
@@ -493,7 +502,7 @@ impl SpeechModel {
             Self::Qwen3Asr => "Indonesian + English",
             Self::WhisperUrdu => "Urdu",
             Self::ParakeetUltra => "Romanian + 24 languages",
-            Self::TyphoonThai => "Thai",
+            Self::TyphoonThai | Self::TyphoonThaiLarge => "Thai",
         }
     }
 
@@ -506,6 +515,7 @@ impl SpeechModel {
             Self::WhisperUrdu => "Whisper Small (Urdu)",
             Self::ParakeetUltra => "Parakeet Ultra (Romanian + 24 languages)",
             Self::TyphoonThai => "Typhoon ASR (Thai)",
+            Self::TyphoonThaiLarge => "Typhoon ASR 1.7B (Thai)",
         }
     }
 
@@ -518,12 +528,13 @@ impl SpeechModel {
             Self::WhisperUrdu => "Urdu (PK)",
             Self::ParakeetUltra => "Parakeet (25 lang)",
             Self::TyphoonThai => "Typhoon (TH)",
+            Self::TyphoonThaiLarge => "Typhoon 1.7B (TH)",
         }
     }
 
     pub fn quant_label(self) -> &'static str {
         match self {
-            Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra => "Q4_K_M",
+            Self::Cohere2Nano | Self::Qwen3Asr | Self::ParakeetUltra | Self::TyphoonThaiLarge => "Q4_K_M",
             Self::WhisperUrdu => "Q5_K_M",
             Self::Moonshine | Self::GigaAm | Self::TyphoonThai => "Q8_0",
         }
@@ -538,6 +549,7 @@ impl SpeechModel {
             Self::WhisperUrdu => "whisper-small-Q5_K_M.gguf",
             Self::ParakeetUltra => "parakeet-ultra-Q4_K_M.gguf",
             Self::TyphoonThai => "typhoon-asr-qwen-0.6b-ctx-Q8_0.gguf",
+            Self::TyphoonThaiLarge => "typhoon-asr-qwen-1.7b-ctx-Q4_K_M.gguf",
         }
     }
 
@@ -545,7 +557,7 @@ impl SpeechModel {
         match self {
             Self::Cohere2Nano => find_cohere_2_nano(),
             Self::Moonshine => find_moonshine_medium(),
-            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra | Self::TyphoonThai => {
+            Self::GigaAm | Self::Qwen3Asr | Self::WhisperUrdu | Self::ParakeetUltra | Self::TyphoonThai | Self::TyphoonThaiLarge => {
                 let base = crate::paths::local_data_root()?.join("KuHu");
                 ["models", "voice-0.6"]
                     .iter()

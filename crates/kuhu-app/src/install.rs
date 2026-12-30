@@ -61,7 +61,7 @@ fn model_file(model: SpeechModel) -> Option<PinnedFile> {
         SpeechModel::WhisperUrdu => (model.file_name(), "https://huggingface.co/handy-computer/whisper-small-gguf/resolve/4afdc7942ecf1997f359deae48a63506b062eac4/whisper-small-Q5_K_M.gguf", 193749056, "326cd00c3e7217c751667c7c1600eaf7e0de174e186ca2c16b4bf590251c3c3b"),
         SpeechModel::Qwen3Asr => (model.file_name(), "https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/7e7c69a577fa2725dfedbe34b5e999336e30a19b/Qwen3-ASR-0.6B-Q4_K_M.gguf", 589560480, "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0"),
         SpeechModel::ParakeetUltra => (model.file_name(), "https://huggingface.co/handy-computer/parakeet-ultra-gguf/resolve/a1539be1b849ea7463b88343e5277b373d0c4ea9/parakeet-ultra-Q4_K_M.gguf", 486280096, "c69b7a5f9071a7afd8a1818ef7ae542c386c4b01ed0cac380c19a99947646bf9"),
-        SpeechModel::TyphoonThai => return None,
+        SpeechModel::TyphoonThai | SpeechModel::TyphoonThaiLarge => return None,
     })
 }
 
@@ -710,7 +710,8 @@ fn verify_existing_pack() -> Result<()> {
 fn every_speech_model_has_a_pinned_download() {
     for model in SpeechModel::ALL {
         let Some((name, url, size, hash)) = model_file(model) else {
-            assert_eq!(model, SpeechModel::TyphoonThai, "only this one is not hosted yet");
+            assert!(model.is_typhoon(), "only the Thai ones are not hosted yet");
+            assert_eq!(SpeechModel::from_path(model.file_name()), model);
             let steps = manual_install(model).unwrap();
             assert!(steps.contains(model.file_name()) && steps.contains("models"), "{steps}");
             continue;
