@@ -199,7 +199,7 @@ const NOT_LEADS: &[&str] = &["อย่าง", "แต่ง", "แต่ละ
 
 const FILLERS: &[&str] = &[
     "รบกวนช่วย", "รบกวน", "กรุณา", "โปรด", "ช่วย", "ผมอยากให้", "ฉันอยากให้", "อยากให้", "เอ่อ", "เออ", "อ่า", "อืม",
-    "อือ", "โอเค", "เอาล่ะ", "งั้น", "คือว่า", "คือ", "แบบว่า", "เฮ้", "สวัสดี", "ลอง", "ครับ", "ค่ะ", "คะ", "นะ", "จ้ะ", "จ้า", "ก็",
+    "อือ", "โอเค", "เอาล่ะ", "งั้น", "คือว่า", "คือ", "แบบว่า", "เฮ้ย", "เห้ย", "เฮ้", "เอ๊ะ", "สวัสดี", "ลอง", "ครับ", "ค่ะ", "คะ", "นะ", "จ้ะ", "จ้า", "ก็",
     "หน่อย",
     // Calling the app by its name.
     "คู่หู",
@@ -214,7 +214,7 @@ const TAILS: &[&str] = &[
 /// What a sentence ends with. "นะ", "ที", "เลย" and "ด้วย" also stand in the middle of one.
 const ENDINGS: &[&str] = &[
     "ครับ", "ครับผม", "ค่ะ", "คะ", "จ้ะ", "จ้า", "หน่อย", "ให้ที", "ไหม", "มั้ย", "ไหน", "ยังไง", "อย่างไร", "อะไร", "เท่าไหร่", "เท่าไร",
-    "เมื่อไหร่", "เมื่อไร", "หรือเปล่า", "รึเปล่า", "หรือยัง", "รึยัง", "ทำไม",
+    "เมื่อไหร่", "เมื่อไร", "หรือเปล่า", "รึเปล่า", "หรือยัง", "รึยัง", "ทำไม", "ล่ะ", "เนี่ย",
 ];
 
 const BARE_VERBS: &[&str] = &[
@@ -234,6 +234,19 @@ const THANKS: &[&str] = &[
 
 pub fn has_thai(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '\u{0E01}'..='\u{0E5B}'))
+}
+
+/// The byte ranges of `s` that are Thai.
+pub fn runs(s: &str) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (at, c) in s.char_indices().filter(|(_, c)| matches!(c, '\u{0E01}'..='\u{0E5B}')) {
+        let end = at + c.len_utf8();
+        match runs.last_mut() {
+            Some(last) if last.end == at => last.end = end,
+            _ => runs.push(at..end),
+        }
+    }
+    runs
 }
 
 /// Left out when comparing: spaces, pause punctuation, tone marks, "็", "์" and the repeat sign "ๆ".
@@ -257,7 +270,7 @@ fn normalize(raw: &str) -> String {
 }
 
 /// The untouched rest of `text` after `prefix`.
-fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     let mut want = folded(prefix).peekable();
     let mut chars = text.char_indices();
     while want.peek().is_some() {
@@ -267,6 +280,26 @@ fn after<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
         }
     }
     Some(chars.as_str().trim_start_matches(is_skipped))
+}
+
+/// Without the spaces and punctuation around it.
+pub(crate) fn trim(text: &str) -> &str {
+    text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?' | ',' | '…' | '"' | '“' | '”' | '\u{0E46}'))
+}
+
+/// The rest after a word of politeness or hesitation at the start. Tone marks count, or "ก็" would be
+/// the start of "ก่อน".
+pub(crate) fn after_politeness(text: &str) -> Option<&str> {
+    FILLERS.iter().chain(TAILS).find_map(|w| text.strip_prefix(w))
+}
+
+/// Whether `text` has `word` in it. A Latin word must stand by itself.
+pub(crate) fn has(text: &str, word: &str) -> bool {
+    if word.is_ascii() {
+        return text.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w.eq_ignore_ascii_case(word));
+    }
+    let (text, word): (String, String) = (folded(text).collect(), folded(word).collect());
+    text.contains(&word)
 }
 
 /// One layer of politeness or hesitation less, or `None` when there is nothing left to take off.
@@ -506,7 +539,9 @@ fn pointing(raw: &str) -> Option<(String, bool)> {
     let name = rest.trim_matches(['"', '\'', '“', '”', '‘', '’', ' ']);
     // "คุณอยู่ไหน" is not about the screen.
     let person = ["ผม", "ฉัน", "หนู", "เรา", "คุณ", "เธอ", "เขา", "แก", "ตอนนี้", "มัน"].contains(&name);
-    (name.chars().count() >= 2 && !person).then(|| (name.to_lowercase(), marked.is_some()))
+    // "ปุ่มนี้อยู่ตรงไหน" gives no name to look for.
+    let nameless = ["นี้", "นี่", "นั้น", "นั่น", "อันนี้", "อันนั้น", "ตรงนี้", "ตรงนั้น"].contains(&name);
+    (name.chars().count() >= 2 && !person && !nameless).then(|| (name.to_lowercase(), marked.is_some()))
 }
 
 /// The control, file or text whose place on the screen the user asks for.
@@ -517,6 +552,134 @@ pub fn location(raw: &str) -> Option<String> {
 /// Whether the user asks to have something marked on the screen: "วงปุ่มบันทึกให้ดูหน่อย".
 pub fn is_pointing(raw: &str) -> bool {
     pointing(raw).is_some_and(|(_, marked)| marked)
+}
+
+/// What the mouse can be on: "ปุ่มนี้", "ข้อความสีแดงตรงนี้". Many of them only begin a longer word, such as "ตัวเลข".
+const THINGS: &[&str] = &[
+    "อัน", "ตรง", "สิ่ง", "ตัว", "จุด", "ส่วน", "ช่อง", "บรรทัด", "คอลัมน์", "ปุ่ม", "ปุ่น", "ไอคอน", "คำ", "ข้อ", "ประโยค", "ย่อหน้า", "เมนู", "ลิงก์", "ลิงค์", "รูป",
+    "ภาพ", "กราฟ", "ตาราง", "ไฟล์", "โฟลเดอร์", "แท็บ", "แท็ป", "สัญลักษณ์", "เครื่องหมาย", "โค้ด", "สูตร", "แจ้งเตือน", "การแจ้งเตือน", "การตั้งค่า", "ป้าย", "โลโก้", "คน",
+    "สินค้า", "คลิป", "วิดีโอ", "วีดีโอ", "อีเมล", "เมล", "โพสต์", "คอมเมนต์", "หัวข้อ", "รายการ", "ชื่อ", "เลข", "สี", "กล่อง", "ฟังก์ชัน", "ตัวเลือก", "เออเร่อ", "เออเรอร์", "ป๊อปอัป", "error", "icon",
+    "button", "link", "file", "folder", "tab", "menu", "text", "logo", "setting", "option", "popup", "code", "warning", "function",
+];
+
+/// A "นี้" after one of these is about the time, the whole page or what was just said, and not about the mouse.
+const NOT_POINTED_AT: &[&str] = &[
+    "วัน", "ตอน", "ปี", "เดือน", "คืน", "อาทิตย์", "สัปดาห์", "เช้า", "เย็น", "บ่าย", "ช่วง", "ขณะ", "เวลา", "เดี๋ยว", "พรุ่ง", "เมื่อกี้", "แบบ", "อย่าง", "แค่", "เท่า", "จาก", "แถว",
+    "หน้า", "จอ", "เว็บ", "เว็บไซต์", "แอป", "แอพ", "โปรแกรม", "หน้าต่าง", "เพจ", "เครื่อง", "คอม", "ตอบ", "เรื่อง", "ที่",
+];
+
+const QUESTIONS: &[&str] = &[
+    "อะไร", "ไหม", "มั้ย", "มั๊ย", "ยังไง", "อย่างไร", "ไง", "ทำไม", "ใคร", "เท่าไหร่", "เท่าไร", "กี่", "หรือเปล่า", "รึเปล่า", "ป่าว", "หรือยัง", "รึยัง", "เหรอ", "หรอ", "เมื่อไหร่", "เมื่อไร",
+];
+
+/// What people say before the question itself. Longer ones first.
+const ASKING: &[&str] = &[
+    "อยากรู้ว่า", "อยากรู้", "อยากถามว่า", "อยากถาม", "ขอถามหน่อยว่า", "ขอถามหน่อย", "ขอถามว่า", "ขอถาม", "ถามหน่อยว่า", "ถามหน่อย", "บอกผมหน่อยว่า", "บอกฉันหน่อยว่า",
+    "บอกหนูหน่อยว่า", "บอกให้หน่อยว่า", "บอกหน่อยว่า", "บอกหน่อย", "บอกทีว่า", "บอกได้ไหมว่า", "บอกได้มั้ยว่า", "บอกว่า", "บอก", "รู้ไหมว่า", "รู้มั้ยว่า", "รู้ไหม", "รู้มั้ย", "รู้จัก",
+    "คิดว่า", "สงสัยว่า", "สงสัย", "ดูให้หน่อยว่า", "ดูให้หน่อย", "ดูหน่อยว่า", "ดูหน่อย", "ดูว่า", "ดูซิว่า", "ดูสิว่า", "ดูซิ", "ดูสิ", "ดู", "แล้วก็", "แล้วถ้า", "แล้ว", "ถ้า", "ว่า",
+];
+
+/// These need no question word: "อธิบายตรงนี้หน่อย".
+const EXPLAINING: &[&str] = &["อธิบาย", "ขยายความ", "แปล", "อ่าน", "ไม่เข้าใจ", "ไม่รู้จัก", "งง"];
+
+/// What stands between "อธิบาย" and the thing. Longer ones first.
+const EXPLAINING_GLUE: &[&str] = &[
+    "ให้ฟังหน่อยว่า", "ให้ฟังหน่อย", "ให้ฟังว่า", "ให้ฟัง", "ให้หน่อยว่า", "ให้หน่อย", "ให้ทีว่า", "ให้ที", "หน่อยว่า", "หน่อย", "เกี่ยวกับ", "เรื่อง", "ว่า", "กับ",
+];
+
+/// Doing something with the thing. Only a question about how or what is about the mouse then: "กดปุ่มนี้แล้วจะเกิดอะไรขึ้น".
+const USING: &[&str] = &["กด", "คลิก", "ใช้", "เปิด", "ปิด", "แก้", "ลบ", "เลือก", "ตั้งค่า", "ย้าย", "ซ่อน", "เรียก"];
+
+/// "ที่ผมชี้อยู่คืออะไร", "เมาส์ผมชี้อะไรอยู่".
+const AT_THE_MOUSE: &[&str] = &[
+    "ที่ผมชี้", "ที่ฉันชี้", "ที่หนูชี้", "ที่เราชี้", "ที่ชี้อยู่", "ที่กำลังชี้", "ตรงที่ชี้", "สิ่งที่ชี้", "ผมชี้อะไร", "ฉันชี้อะไร", "หนูชี้อะไร", "เราชี้อะไร", "ผมกำลังชี้", "ฉันกำลังชี้", "หนูกำลังชี้", "เรากำลังชี้",
+    "ใต้เมาส์", "ตรงเมาส์", "เมาส์ชี้", "เมาส์ผมชี้", "เมาส์ฉันชี้", "เมาส์หนูชี้", "เมาส์กำลังชี้", "เมาส์อยู่บน", "เมาส์ผมอยู่บน", "เมาส์อยู่ตรง", "เมาส์วางอยู่", "ชี้เมาส์",
+    // The speech model likes to write "ที่" for "ชี้".
+    "เมาส์ผมที่อะไร", "เมาส์ฉันที่อะไร", "เมาส์หนูที่อะไร", "เมาส์ที่อะไร",
+];
+
+pub(crate) fn is_question(text: &str) -> bool {
+    QUESTIONS.iter().any(|w| text.contains(w))
+}
+
+/// The rest after "ปุ่มนี้", "ไอ้อันนี้" or "ข้อความสีแดงตรงนี้".
+fn after_thing(text: &str) -> Option<&str> {
+    let this = |thing: &str| {
+        let rest = after(text, thing).or_else(|| ["ไอ้", "เจ้า"].iter().find_map(|w| after(after(text, w)?, thing)))?;
+        let (at, this) = rest.char_indices().take(24).find_map(|(i, _)| {
+            ["นี้", "นี่", "เนี้ย", "เนี่ย"].iter().find(|w| rest[i..].starts_with(**w)).map(|w| (i, w.len()))
+        })?;
+        let between = rest[..at].trim_end();
+        (!NOT_POINTED_AT.iter().any(|w| between.ends_with(w)) && !is_question(between)).then(|| rest[at + this..].trim_start())
+    };
+    // "ค้นหา" is "คน" with a tone mark.
+    THINGS.iter().filter(|t| **t != "คน" || !text.starts_with("ค้น")).find_map(|thing| this(thing))
+}
+
+/// "ปุ่มนี้" and then a question about it, but not "อันนี้ช่วยปิดให้หน่อยได้ไหม".
+fn asks_about_it(after_thing: &str) -> bool {
+    let Some((at, word)) = QUESTIONS.iter().filter_map(|w| Some((after_thing.find(w)?, *w))).min() else {
+        return ["ล่ะ", "หล่ะ", "ละ"].iter().any(|w| layers(after_thing).any(|t| t == *w));
+    };
+    let before = after_thing[..at].replace("ทำให้", "");
+    let request = ["ช่วย", "ให้หน่อย", "ให้ที", "ให้ผม", "ให้ฉัน", "ให้หนู"].iter().any(|w| before.contains(w))
+        || matches!(word, "ไหม" | "มั้ย" | "มั๊ย") && before.contains("ให้");
+    // "ปุ่มนี้อยู่ตรงไหน" means one that was talked about.
+    at <= 180 && !request
+}
+
+/// "นี่คืออะไร", "นี่ปุ่มอะไร", but not "นี่ วันนี้กินอะไรดี".
+fn asks_what_this_is(text: &str) -> bool {
+    let mut rest = match after(text, "นี่") {
+        Some(rest) => rest,
+        // "ปุ่มอะไรเนี่ย"
+        None => {
+            let what = THINGS.iter().find_map(|t| after(text, t)).unwrap_or(text);
+            let what = after(what, "คือ").unwrap_or(what);
+            return after(what, "อะไร").is_some_and(|end| ["เนี่ย", "เนี้ย", "นี่"].contains(&end));
+        }
+    };
+    while let Some(next) = ["มัน", "คือ", "เป็น"].iter().find_map(|w| after(rest, w)) {
+        rest = next;
+    }
+    ["อะไร", "ใคร", "แปลว่า", "หมายความว่า", "หมายถึง", "ทำอะไร", "ทำงานยังไง", "ใช้ทำ", "ใช้ยังไง", "ใช้อย่างไร", "มีไว้"].iter().any(|w| after(rest, w).is_some())
+        || THINGS.iter().any(|t| after(rest, t).is_some_and(|r| after(r, "อะไร").is_some()))
+}
+
+/// Whether the question is about whatever the mouse is on: "อันนี้คืออะไร", "อธิบายตรงนี้หน่อย", "ทำไมปุ่มนี้กดไม่ได้".
+/// Text to be typed or searched for isn't, and neither is a request to do something.
+pub fn asks_about_pointer(raw: &str) -> bool {
+    if !has_thai(raw) {
+        return false;
+    }
+    // The name comes off first, because the speech model has many ways to write it.
+    let text = normalize(crate::name::after_name(raw).map_or(raw, |(rest, _)| rest));
+    if is_pointing(&text) {
+        return false;
+    }
+    let asks = layers(&text).any(|text| {
+        let mut rest = text;
+        while let Some(next) = ASKING.iter().find_map(|w| after(rest, w)).filter(|next| !next.is_empty()) {
+            // "ดูอันนี้หน่อย"
+            if after(rest, "ดู").is_some() && after_thing(next).is_some_and(str::is_empty) {
+                return true;
+            }
+            rest = next;
+        }
+        let why = after(rest, "ทำไม").is_some_and(|r| after_thing(r).is_some());
+        let explain = EXPLAINING.iter().find_map(|w| after(rest, w)).is_some_and(|mut r| {
+            while let Some(next) = EXPLAINING_GLUE.iter().find_map(|w| after(r, w)) {
+                r = next;
+            }
+            after_thing(r).is_some()
+        });
+        let using = USING.iter().find_map(|w| after(rest, w)).and_then(after_thing)
+            .is_some_and(|r| asks_about_it(r) && ["อะไร", "ไง", "อย่างไร", "ทำไม"].iter().any(|w| r.contains(w)));
+        why || explain || using || after_thing(rest).is_some_and(asks_about_it) || asks_what_this_is(rest)
+    });
+    let quoted = ["พิมพ์", "เขียน", "ค้นหา", "เสิร์ช", "ส่งข้อความ", "ตอบว่า", "ถามแม่", "จดว่า"].iter().any(|w| layers(&text).any(|t| after(t, w).is_some()));
+    asks || !quoted && AT_THE_MOUSE.iter().any(|w| after_any(&text, w))
+        && (is_question(&text) || layers(&text).any(|t| EXPLAINING.iter().any(|w| after(t, w).is_some())))
 }
 
 /// Thanks or praise that isn't a request.
@@ -638,6 +801,34 @@ pub fn word_count(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thai_parts_of_a_text_are_found() {
+        assert_eq!(runs("กด Ctrl + S ก็ได้"), [0..6, 16..31]);
+        assert!(runs("Save (Ctrl + S)").is_empty());
+    }
+
+    #[test]
+    fn questions_about_what_the_mouse_is_on() {
+        let missed = |texts: &[&'static str], is: bool| texts.iter().copied().filter(|t| asks_about_pointer(t) != is).collect::<Vec<_>>();
+        assert_eq!(missed(&[
+            "อันนี้คืออะไร", "นี่คืออะไร", "นี่อะไร", "นี่มันคืออะไรเนี่ย", "ปุ่มนี้ทำอะไร", "ปุ่นนี้ทำอะไร", "ตรงนี้แปลว่าอะไร", "อธิบายตรงนี้หน่อย", "อธิบายอันนี้", "ช่วยอธิบายอันนี้ให้ฟังหน่อยครับ",
+            "ข้อความนี้หมายความว่าอะไร", "อ่านตรงนี้ให้ฟังหน่อย", "แปลคำนี้ให้หน่อย", "แปลข้อความนี้เป็นภาษาไทยหน่อย", "ไอคอนนี้ใช้ทำอะไร", "ไอ้ข้อนี้ใช้ทำอะไร", "ทำไมปุ่มนี้กดไม่ได้",
+            "ที่ผมชี้อยู่คืออะไร", "เมาส์ผมชี้อะไรอยู่", "เมาส์ผมที่อะไรอยู่", "ใต้เมาส์คืออะไร", "อธิบายที่ผมชี้หน่อย", "แล้วอันนี้ล่ะ", "แล้วปุ่มนี้ล่ะครับ", "ลิงก์นี้ปลอดภัยไหม",
+            "เฮ้ คู่หู อันนี้คืออะไร", "เอ๊ะ คู่หูอันนี้คืออะไร", "คู่หูช่วยอธิบายตรงนี้หน่อย", "icon นี้คืออะไร", "error นี้แปลว่าอะไร", "ข้อความสีแดงตรงนี้แปลว่าอะไร", "ปุ่มตรงมุมขวานี้คืออะไร",
+            "อันเนี้ยคืออะไร", "ไอ้ปุ่มนี้มันทำอะไรได้", "บอกหน่อยว่าอันนี้คืออะไร", "อยากรู้ว่าปุ่มนี้ทำอะไร", "ดูอันนี้หน่อย", "ช่วยดูให้หน่อยว่าอันนี้คืออะไร", "ถ้ากดปุ่มนี้จะเกิดอะไรขึ้น",
+            "กดปุ่มนี้แล้วเกิดอะไรขึ้น", "ใช้อันนี้ยังไง", "อันนี้ใช้ได้ไหม", "ไม่เข้าใจตรงนี้", "นี่ปุ่มอะไร", "ปุ่มอะไรเนี่ย", "อะไรเนี่ย", "คนนี้คือใคร", "คำนี้อ่านว่าอะไร", "อันนี้แปลว่าไง",
+            "โค้ดบรรทัดนี้ทำอะไร", "ปุ่มนี้ทำให้ไฟล์หายไหม", "ย่อหน้านี้พูดถึงอะไร",
+        ], true), [""; 0]);
+        assert_eq!(missed(&[
+            "วันนี้อากาศเป็นยังไง", "ตอนนี้กี่โมงแล้ว", "เปิดไฟล์นี้", "ปิดหน้าต่างนี้", "พิมพ์ว่าอันนี้คืออะไร", "ค้นหาว่าอันนี้คืออะไร", "หน้านี้เกี่ยวกับอะไร", "เว็บนี้ปลอดภัยไหม", "ลบไฟล์นี้ให้หน่อย",
+            "ปุ่มบันทึกอยู่ตรงไหน", "ปุ่มนี้อยู่ตรงไหน", "อันนี้ช่วยปิดให้หน่อยได้ไหม", "อันนี้ส่งให้แม่ได้ไหม", "พรุ่งนี้ทำอะไรดี", "ปุ่มในหน้านี้มีอะไรบ้าง", "ไฟล์วันนี้มีอะไรบ้าง", "ชี้ให้ดูหน่อยว่าปุ่มบันทึกอยู่ตรงไหน",
+            "นี่ วันนี้กินอะไรดี", "คำตอบนี้มาจากไหน", "เปิดไฟล์นี้ใน Chrome", "อันนี้โอเคแล้ว", "เปิดยูทูป", "เมาส์ยี่ห้ออะไรดี", "ร้านแถวนี้มีอะไรอร่อย", "ลบไฟล์นี้ได้ไหม", "คืออะไร", "ทำไมฟ้าถึงเป็นสีฟ้า", "what is this",
+            "ตัวผมตอนนี้ควรทำอะไร", "ส่งข้อความหาแม่ว่าอันนี้คืออะไร", "",
+        ], false), [""; 0]);
+        assert_eq!(location("ปุ่มนี้อยู่ตรงไหน"), None);
+        assert!(is_finished("แล้วอันนี้ล่ะ") && !is_finished("อันนี้"));
+    }
 
     #[test]
     fn complete_commands_map_to_known_english_ones() {

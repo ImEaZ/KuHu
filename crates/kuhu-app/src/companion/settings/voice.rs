@@ -17,7 +17,7 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
     let listening = s.voice_ui.listening;
     let mic_status = if listening { "Listening" }
         else if !s.voice_ui.monitoring { "Muted" }
-        else if s.cfg_snapshot.voice.wake_on_hey_dive { "Wake standby" }
+        else if s.cfg_snapshot.voice.wake_on_name { "Wake standby" }
         else { "Voice controls" };
     let level = if listening { (s.voice_ui.rms_level * 1800.).clamp(0., meter_width) } else { 0. };
     let name = if s.voice_ui.mic_name.is_empty() { "Waiting for microphone…" } else { &s.voice_ui.mic_name };
@@ -139,8 +139,8 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.voice.always_listening = !s.cfg_snapshot.voice.always_listening;
                     if s.cfg_snapshot.voice.always_listening {
-                        if s.cfg_snapshot.voice.wake_on_hey_dive {
-                            s.cfg_snapshot.voice.wake_on_hey_dive = false;
+                        if s.cfg_snapshot.voice.wake_on_name {
+                            s.cfg_snapshot.voice.wake_on_name = false;
                             if let Some(deps) = &s.deps {
                                 deps.voice.reload(s.cfg_snapshot.voice.clone());
                             }
@@ -215,10 +215,16 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
         },
         k,
     ));
+    let name = s.speech_model.wake_word();
+    let (pointing, called) = if s.speech_model == SpeechModel::TyphoonThai {
+        ("อันนี้คืออะไร", "คู่หู อันนี้คืออะไร")
+    } else {
+        ("What does this mean?", "Hey KuHu, what does this mean?")
+    };
     let controls = col().w_full().gap(10.)
             .child(toggle_row(
                 "Use my pointer for questions",
-                "Point at a control and ask “What does this mean?” Its position and accessible label help the model answer.",
+                &format!("The position and accessible label of a control help the model answer. Point at one and ask “{pointing}”"),
                 s.cfg_snapshot.pointer_context,
                 "sw-pointer-context",
                 |s: &mut CompanionState| {
@@ -228,14 +234,14 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
                 k,
             ))
             .child(toggle_row(
-                "Wake with “Hey Dive”",
-                "Keeps the mic and local speech model on in standby. Say “Hey Dive” alone or before a task. Stop returns to standby.",
-                s.cfg_snapshot.voice.wake_on_hey_dive,
+                &format!("Wake with “{name}”"),
+                &format!("Keeps the mic and local speech model on in standby. Stop returns to standby. Say “{name}” alone or before a task, as in “{called}”"),
+                s.cfg_snapshot.voice.wake_on_name,
                 "sw-wake",
                 |s: &mut CompanionState| {
                     let voice = &mut s.cfg_snapshot.voice;
-                    voice.wake_on_hey_dive = !voice.wake_on_hey_dive;
-                    if voice.wake_on_hey_dive { voice.always_listening = false; }
+                    voice.wake_on_name = !voice.wake_on_name;
+                    if voice.wake_on_name { voice.always_listening = false; }
                     if let Some(deps) = &s.deps {
                         deps.voice.stop_listening();
                         deps.voice.reload(voice.clone());
@@ -253,30 +259,30 @@ pub(super) fn voice_settings(s: &CompanionState, k: &Kit, stack: bool, overlays:
 #[cfg(all(windows, target_arch = "x86_64"))]
 fn spoken_replies(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let on = s.cfg_snapshot.voice.feedback_mode != kuhu_core::VoiceFeedbackMode::Silent;
-    if matches!(s.speech_pack, SpeechPack::Ready) {
-        return toggle_row(
-            "Read replies aloud",
-            "Piper · Lessac, English. The mic listens for “shush” or “quiet” during playback when speech recognition is ready.",
-            on, "sw-read-replies", move |s| s.read_replies(!on), k,
-        );
-    }
-    let mut line = if stack { col().w_full() } else { row().w_full().items_center().justify_between() };
-    line = line.gap(14.).py(6.).child(col().min_w(0.).shrink().grow(1.).gap(4.)
-        .child(text("Read replies aloud").font(inter_style(14., 510.)).color(text_primary()))
-        .child(text("Piper · Lessac, English · 86 MB. Runs locally. The mic listens for “shush” or “quiet” during playback.")
-            .w_full().wrap().font(inter_style(12.5, 420.).lh(18.)).color(text_dim())));
+    let stop = s.speech_model.stop_word();
+    let about = match &*crate::tts::VOICES {
+        [Some(thai), Some(english)] => format!("Thai with the Windows voice {thai}, and English words with {english}. Say “{stop}” to stop. The mic listens for that while KuHu reads."),
+        [None, Some(english)] => format!("English with the Windows voice {english}. To hear Thai as well, add a Thai voice in the Windows settings under Time & language, Speech. Say “{stop}” to stop."),
+        _ => "Add voices in the Windows settings under Time & language, Speech.".into(),
+    };
+    let block = col().w_full().gap(4.).child(toggle_row(
+        "Read replies aloud", &about, on, "sw-read-replies", move |s: &mut CompanionState| s.read_replies(!on), k,
+    ));
+    let failed = matches!(s.speech_pack, SpeechPack::Failed(_));
+    let status = match &s.speech_pack {
+        SpeechPack::Ready => return block,
+        SpeechPack::Installing(percent) => field_label(&format!("Installing {percent}%")),
+        _ => Button::new(if failed { "Retry" } else { "Install" })
+            .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
+            .on_press(|s: &mut CompanionState| s.install_speech_pack()).build(k).key("install-piper"),
+    };
+    let line = if stack { col().w_full() } else { row().w_full().items_center().justify_between() };
+    let block = block.child(line.gap(14.).py(6.).child(col().min_w(0.).shrink().grow(1.).gap(4.)
+        .child(text("Another English voice").font(inter_style(14., 510.)).color(text_primary()))
+        .child(text("Piper · Lessac, 86 MB, for replies in English alone.")
+            .w_full().wrap().font(inter_style(12.5, 420.).lh(18.)).color(text_dim()))).child(status));
     match &s.speech_pack {
-        SpeechPack::Installing(percent) => line.child(field_label(&format!("Installing {percent}%"))),
-        status => {
-            let failed = matches!(status, SpeechPack::Failed(_));
-            let action = Button::new(if failed { "Retry" } else { "Install and enable" })
-                .variant(ButtonVariant::Contrast).control_size(ControlSize::Small)
-                .on_press(|s: &mut CompanionState| s.install_speech_pack()).build(k).key("install-piper");
-            let mut block = col().w_full().child(line.child(action));
-            if let SpeechPack::Failed(message) = status {
-                block = block.child(field_label(&format!("Could not install the voice. {message}")));
-            }
-            block
-        }
+        SpeechPack::Failed(message) => block.child(field_label(&format!("Could not install the voice. {message}"))),
+        _ => block,
     }
 }

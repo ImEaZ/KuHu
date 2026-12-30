@@ -163,7 +163,35 @@ type FnStreamReset = unsafe extern "C" fn(*mut c_void);
 /// Typhoon was trained with a list of likely words in the prompt, then the language on its own line.
 /// Without this list it misspells short commands such as "เปิดเครื่องคิดเลข" much more often. In our test,
 /// Qwen3-ASR read such a list aloud when it heard only noise, so it must not get one.
-const THAI_HINTS: &CStr = c"YouTube Google Chrome Facebook Spotify Notepad หยุด ยกเลิก ไม่ ใช่ ตกลง เปิด ปิด แท็บ แท็บใหม่ เลื่อนขึ้น เลื่อนลง ลดเสียง เพิ่มเสียง เครื่องคิดเลข โฟลเดอร์ ดาวน์โหลด เบราว์เซอร์ หน้าต่าง การตั้งค่า บันทึกไฟล์ ค้นหา วาดรูป โน้ตแพด\nThai";
+macro_rules! thai_hints {
+    ($first:literal, $last:literal) => {
+        match CStr::from_bytes_with_nul(concat!($first, "YouTube Google Chrome Facebook Spotify Notepad หยุด ยกเลิก ไม่ ใช่ ตกลง เปิด ปิด แท็บ แท็บใหม่ เลื่อนขึ้น เลื่อนลง ลดเสียง เพิ่มเสียง เครื่องคิดเลข โฟลเดอร์ ดาวน์โหลด เบราว์เซอร์ หน้าต่าง การตั้งค่า บันทึกไฟล์ ค้นหา วาดรูป โน้ตแพด", $last, "\nThai\0").as_bytes()) {
+            Ok(hints) => hints,
+            Err(_) => panic!("a zero in the hints"),
+        }
+    };
+}
+
+/// What the next words are likely to be.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Expected {
+    #[default]
+    Request,
+    /// The app's name, in standby. The first word of the list is heard best.
+    Name,
+    /// Someone interrupting a reply that is read aloud.
+    Silence,
+}
+
+impl Expected {
+    const fn thai_hints(self) -> &'static CStr {
+        match self {
+            Self::Request => thai_hints!("", " คู่หู เงียบ ปุ่ม ไอคอน ซ่อนคำตอบ ยกเลิก"),
+            Self::Name => thai_hints!("คู่หู ", ""),
+            Self::Silence => thai_hints!("เงียบ หยุดพูด หยุดอ่าน พอแล้ว ", ""),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SttModelFamily {
@@ -213,8 +241,8 @@ impl SttModelFamily {
         }
     }
 
-    fn prompt(self) -> Option<&'static CStr> {
-        (self == Self::TyphoonThai).then_some(THAI_HINTS)
+    fn prompt(self, expected: Expected) -> Option<&'static CStr> {
+        (self == Self::TyphoonThai).then(|| expected.thai_hints())
     }
 
     /// When output starts looping, the engine drops the repeats and keeps the text before them.
@@ -438,6 +466,7 @@ pub struct TranscribeEngine {
     model_family: SttModelFamily,
     cohere_vietnamese: bool,
     romanian_speech: bool,
+    expected: Expected,
     model_label: String,
     fn_status_string: FnStatusString,
     fn_run_params_init: FnRunParamsInit,
@@ -593,6 +622,7 @@ impl TranscribeEngine {
                 model_family,
                 cohere_vietnamese: false,
                 romanian_speech: false,
+                expected: Expected::Request,
                 model_label,
                 fn_status_string,
                 fn_run_params_init,
@@ -661,7 +691,7 @@ impl TranscribeEngine {
             if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
-            if let Some(prompt) = self.model_family.prompt() {
+            if let Some(prompt) = self.model_family.prompt(self.expected) {
                 run_params.prompt = prompt.as_ptr();
             }
             let rc = fn_run(
@@ -863,6 +893,11 @@ impl TranscribeEngine {
         }
     }
 
+    /// What to listen for from the next sentence on.
+    pub fn expect(&mut self, expected: Expected) {
+        self.expected = expected;
+    }
+
     /// A cadence partial may lag the user's last word. Only a decode that
     /// includes the speech tail is suitable for a shorter endpoint.
     pub fn decoded_through_pause(&self) -> bool {
@@ -1019,13 +1054,16 @@ mod tests {
     #[test]
     fn only_typhoon_gets_the_thai_word_list() {
         let typhoon = SttModelFamily::TyphoonThai;
-        let prompt = typhoon.prompt().unwrap().to_str().unwrap();
-        let (hints, language) = prompt.split_once('\n').unwrap();
-        assert_eq!(language, "Thai");
-        assert!(hints.split(' ').count() <= 50, "trained with short lists");
+        for (expected, first) in [(Expected::Request, "YouTube"), (Expected::Name, "คู่หู"), (Expected::Silence, "เงียบ")] {
+            let prompt = typhoon.prompt(expected).unwrap().to_str().unwrap();
+            let (hints, language) = prompt.split_once('\n').unwrap();
+            assert_eq!(language, "Thai");
+            assert!(hints.starts_with(first), "{hints}");
+            assert!(hints.split(' ').count() <= 50, "trained with short lists");
+        }
         assert!(typhoon.is_windowed() && typhoon.language(false).is_none());
         for family in [SttModelFamily::Qwen3Asr, SttModelFamily::CohereTranscribe2, SttModelFamily::ParakeetUltra] {
-            assert!(family.prompt().is_none(), "{family:?}");
+            assert!(family.prompt(Expected::Name).is_none(), "{family:?}");
         }
     }
 

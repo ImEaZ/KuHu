@@ -606,6 +606,16 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let new_session_bg = Arc::clone(&new_session_signal);
     #[cfg(all(windows, target_arch = "x86_64"))]
     let speaker = tts::Speaker::start(&rt, voice.clone());
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let (mut words, speaker) = (harness.words_in_between(), speaker.clone());
+        rt.spawn(async move {
+            while words.changed().await.is_ok() {
+                let next = words.borrow_and_update().clone();
+                if let Some(next) = next { speaker.read(&next); }
+            }
+        });
+    }
     rt.spawn(async move {
         let mut active_session: Option<kuhu_agent::AgentRunOutcome> = None;
         loop {

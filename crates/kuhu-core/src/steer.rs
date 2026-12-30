@@ -428,6 +428,9 @@ impl SteerEvent {
 /// A complete pointing question can consist entirely of words the recognizer
 /// normally ignores individually ("what", "does", "this", "mean").
 pub fn pointing_question(request: &str) -> bool {
+    if crate::thai::asks_about_pointer(request) {
+        return true;
+    }
     let normalized = request
         .to_ascii_lowercase()
         .replace('’', "'")
@@ -438,7 +441,7 @@ pub fn pointing_question(request: &str) -> bool {
     // Dictating a question into another app must not turn the dictation
     // into a request to inspect whatever the user happens to be pointing at.
     let mut words = normalized.as_str();
-    while let Some(rest) = ["yo ", "hey dive ", "hey ", "dive ", "ok ", "okay ", "so ",
+    while let Some(rest) = ["yo ", "hey ", "kuhu ", "ku hu ", "koo hoo ", "ok ", "okay ", "so ",
         "can you ", "could you ", "please ", "tell me ", "show me ", "actually "]
         .iter().find_map(|prefix| words.strip_prefix(prefix))
     {
@@ -782,7 +785,8 @@ fn casual_pointing_and_unrelated_requests() {
         "What am I pointing at?",
         "Explain this warning",
         "Could you please tell me what this is?",
-        "Hey Dive, what am I hovering over?",
+        "Hey KuHu, what am I hovering over?",
+        "อันนี้คืออะไร",
     ] {
         assert!(pointing_question(text), "{text}");
     }
@@ -793,6 +797,7 @@ fn casual_pointing_and_unrelated_requests() {
         "move the cursor",
         "type what does this mean into Notepad",
         "search for how to read this file",
+        "เปิดไฟล์นี้",
     ] {
         assert!(!pointing_question(text), "{text}");
     }

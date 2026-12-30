@@ -1,5 +1,6 @@
 //! Finds a blank part of the screen for text.
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Left, top, right and bottom in pixels.
 type Bounds = (i32, i32, i32, i32);
@@ -27,8 +28,21 @@ pub fn set_answer(area: Option<Bounds>) {
 
 /// Points per sample. Small enough that thin text still shows up.
 pub const CELL: i32 = 2;
-/// The open notch reaches this far down. It is left out of captures, so it would look blank.
+/// The open notch is this high. It is left out of captures, so it would look blank.
 pub const NOTCH: i32 = 170;
+const TASKBAR: i32 = 48;
+
+/// The notch sits above the taskbar instead of at the top of the screen.
+static NOTCH_BELOW: AtomicBool = AtomicBool::new(false);
+
+pub fn set_notch_below(below: bool) {
+    NOTCH_BELOW.store(below, Ordering::Relaxed);
+}
+
+/// What the notch takes from the top and from the bottom of a screen.
+pub fn notch_room() -> (i32, i32) {
+    if NOTCH_BELOW.load(Ordering::Relaxed) { (0, NOTCH + TASKBAR) } else { (NOTCH, 0) }
+}
 const MARGIN: usize = (24 / CELL) as usize;
 /// Clear space kept around the text.
 const PAD: usize = (8 / CELL) as usize;
@@ -119,12 +133,16 @@ impl ScreenMap {
 
     /// The position covering the least, preferring the upper middle between equally good ones.
     pub fn best(&self, w: usize, h: usize) -> Option<Area> {
-        let top = NOTCH as usize / CELL as usize;
-        if self.cols < w + MARGIN * 2 || self.rows < h + MARGIN + top {
+        self.best_beside(notch_room(), w, h)
+    }
+
+    fn best_beside(&self, (above, below): (i32, i32), w: usize, h: usize) -> Option<Area> {
+        let [top, bottom] = [above, below].map(|room| ((room / CELL) as usize).max(MARGIN));
+        if self.cols < w + MARGIN * 2 || self.rows < h + top + bottom {
             return None;
         }
         let ideal = ((self.cols - w) as f32 / 2., (self.rows - h) as f32 / 3.);
-        (top..=self.rows - h - MARGIN).step_by(3)
+        (top..=self.rows - h - bottom).step_by(3)
             .flat_map(|y| (MARGIN..=self.cols - w - MARGIN).step_by(3).map(move |x| (x, y)))
             .filter_map(|(x, y)| self.at(x, y, w, h))
             .min_by_key(|a| {
@@ -176,6 +194,16 @@ mod tests {
         let map = screen(255, 90, |x, y| (100..300).contains(&x) && (104..108).contains(&y));
         let area = map.best(120, 60).unwrap();
         assert!(area.is_blank() && (area.y > 108 || area.y + 60 < 104), "{area:?}");
+    }
+
+    #[test]
+    fn text_stays_clear_of_the_notch_at_either_end() {
+        // Only the bottom of the page is blank, then only the top.
+        let (low, high) = (screen(20, 200, |_, y| y < 190), screen(20, 200, |_, y| y > 80));
+        assert!(low.best_beside((NOTCH, 0), 100, 40).unwrap().is_blank());
+        assert!(low.best_beside((0, NOTCH + TASKBAR), 100, 40).unwrap().y + 40 <= ROWS - 109);
+        assert!(high.best_beside((NOTCH, 0), 100, 40).unwrap().y >= 85);
+        assert!(high.best_beside((0, NOTCH + TASKBAR), 100, 40).unwrap().is_blank());
     }
 
     #[test]

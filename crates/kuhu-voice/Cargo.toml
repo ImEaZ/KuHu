@@ -18,6 +18,9 @@ tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
+    "Foundation_Collections",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Media_Audio",
     "Win32_System_Com_StructuredStorage",

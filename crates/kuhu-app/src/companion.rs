@@ -23,7 +23,7 @@ use kuhu_voice::{
 mod jev;
 use parking_lot::RwLock;
 use rune::{
-    col, el, icon, row, text, App, AppHandle, AppSpec, CloseResponse, Color, ColorScheme, Cx, El, Icon, Key,
+    col, el, icon, row, App, AppHandle, AppSpec, CloseResponse, Color, ColorScheme, Cx, El, Icon, Key,
     KeyEvent, ScrollSpec, TextEdit, TextStyle, Titlebar, Tx,
 };
 use rune_kit::{
@@ -1028,10 +1028,7 @@ impl CompanionState {
                 }).await
             }.await;
             handle.update(move |s, _| match result {
-                Ok(()) => {
-                    s.speech_pack = SpeechPack::Ready;
-                    s.read_replies(true);
-                }
+                Ok(()) => s.speech_pack = SpeechPack::Ready,
                 Err(e) => s.speech_pack = SpeechPack::Failed(format!("{e:#}")),
             });
         });
@@ -1203,7 +1200,7 @@ impl CompanionState {
             deps.voice.stop_listening();
             self.voice_ui = deps.companion_voice();
             crate::notch::wake();
-            self.toast = Some(if self.cfg_snapshot.voice.wake_on_hey_dive {
+            self.toast = Some(if self.cfg_snapshot.voice.wake_on_name {
                 "Stopped · Back in wake standby"
             } else {
                 "Stopped · Microphone muted"
@@ -1417,6 +1414,14 @@ const FAMILIES: (&str, &str) = ("Inter", "Inter");
 
 fn inter_style(size: f32, weight: f32) -> TextStyle {
     TextStyle::new(size, weight).tracking(-0.06 * size)
+}
+
+/// [`rune::text`] with Thai at its own letter spacing. The tight one that suits Inter makes Thai letters touch.
+fn text(content: impl Into<String>) -> El {
+    let content = content.into();
+    let thai: Vec<_> = kuhu_core::thai::runs(&content).into_iter()
+        .map(|run| rune::SpanStyle::new(run.start, run.end).letter_spacing(0.)).collect();
+    rune::text(content).span_styles(thai)
 }
 
 fn companion_kit() -> Kit {
@@ -1973,6 +1978,18 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.voice_ui.listening = true;
         }
         "details" => state.details = true,
+        "timeline-thai" => {
+            state.live_status.running = false;
+            state.voice_ui.listening = false;
+            state.voice_ui.partial_transcript.clear();
+            state.goal_edit = TextEdit::new("ที่นี่ใช้ทำอะไรได้บ้าง ช่วยเปิด Settings ให้ด้วย");
+            if let Some(run) = state.runs.first_mut() {
+                run.goal = "ปุ่มนี้คืออะไร กดแล้วเกิดอะไรขึ้น".into();
+                if let Some(done) = run.events.last_mut() {
+                    done.content = "ปุ่มนี้ใช้บันทึกไฟล์ที่กำลังแก้ไขอยู่ กด Ctrl + S ก็ได้เหมือนกัน".into();
+                }
+            }
+        }
         "provider-menu" => { state.tab = ActiveTab::Models; state.provider_picker.open(); }
         "model-menu" => { state.tab = ActiveTab::Models; state.model_picker.open(); }
         "microphone-menu" => {
@@ -2021,7 +2038,7 @@ pub fn render_headless_snap(out_path: &str, tab: ActiveTab, screen: &str) -> any
             state.settings_page = 1;
             state.live_status.running = false;
             if screen == "voice-ready" {
-                state.cfg_snapshot.voice.wake_on_hey_dive = true;
+                state.cfg_snapshot.voice.wake_on_name = true;
                 state.voice_ui.monitoring = true;
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
@@ -2438,7 +2455,7 @@ mod tests {
             let mut state = CompanionState::preview_demo();
             state.tab = ActiveTab::Models;
             state.settings_page = page;
-            let mut rt = preview_runtime(state, (1140., 720.), 1.);
+            let mut rt = preview_runtime(state, (1140., 900.), 1.);
             rt.frame(0.);
             rt.click_by_role("combobox", label);
             rt.frame(0.25);
@@ -2494,7 +2511,7 @@ mod tests {
         let mut rt = preview_runtime(state, (1140., 1000.), 1.);
         rt.frame(0.);
         rt.click("sw-wake");
-        assert!(rt.state.cfg_snapshot.voice.wake_on_hey_dive);
+        assert!(rt.state.cfg_snapshot.voice.wake_on_name);
         assert!(!rt.state.cfg_snapshot.voice.always_listening);
         rt.frame(0.3);
         rt.click("sw-pointer-context");
@@ -2502,12 +2519,11 @@ mod tests {
         rt.frame(0.3);
         rt.click("sw-always-listen");
         assert!(rt.state.cfg_snapshot.voice.always_listening);
-        assert!(!rt.state.cfg_snapshot.voice.wake_on_hey_dive);
+        assert!(!rt.state.cfg_snapshot.voice.wake_on_name);
         #[cfg(all(windows, target_arch = "x86_64"))]
         {
             use kuhu_core::VoiceFeedbackMode::{Conversational, Silent};
-            assert!(rt.find("install-piper").is_some());
-            rt.update(|s, _| s.speech_pack = SpeechPack::Ready);
+            assert!(rt.find("install-piper").is_some(), "Piper is optional");
             rt.frame(0.3);
             rt.click("sw-read-replies");
             assert_eq!(rt.state.cfg_snapshot.voice.feedback_mode, Conversational);
@@ -2522,7 +2538,7 @@ mod tests {
         let mut state = CompanionState::preview_demo();
         state.tab = ActiveTab::Models;
         state.settings_page = 1;
-        let mut rt = preview_runtime(state, (1140., 720.), 1.);
+        let mut rt = preview_runtime(state, (1140., 900.), 1.);
         rt.frame(0.);
         assert_eq!(rt.state.speech_model, SpeechModel::Cohere2Nano);
         // Primary buttons show exact model names + bracketed languages; Moonshine is retired from primary chips.

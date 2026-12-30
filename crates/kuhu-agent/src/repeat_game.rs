@@ -10,15 +10,10 @@ use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 /// Deliberately match whole requests. A bounded request ("five times", "for
 /// ten seconds"), quoted speech or a second clause must stay with the planner.
 pub(crate) fn repeat_game_requested(goal: &str) -> bool {
+    let goal = kuhu_core::name::called(goal).unwrap_or(goal);
     let lower = goal.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
     let mut text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     for prefix in [
-        "hey dive, ",
-        "hey dive ",
-        "dive, ",
-        "dive ",
-        "hey skydive, ",
-        "skydive, ",
         "please ",
         "could you ",
         "can you ",
@@ -387,7 +382,7 @@ mod tests {
             "Go play some cookie clicker.",
             "Use an auto-clicker on the cookie.",
             "Play Cookie Clicker on another tab.",
-            "Hey Dive, spam click the big cookie.",
+            "Hey KuHu, spam click the big cookie.",
             "Play Cookie Clicker!",
             "Keep clicking the big cookie",
             "Click the cookie until I say stop.",

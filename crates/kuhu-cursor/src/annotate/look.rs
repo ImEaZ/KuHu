@@ -2,7 +2,7 @@
 use super::stroke::Point;
 use super::{INK, Rgb, contrast, luminance};
 use crate::panel::monitor_at;
-use crate::placement::{Area as Cells, NOTCH, ScreenMap};
+use crate::placement::{Area as Cells, ScreenMap, notch_room};
 
 /// Left, top, right and bottom.
 pub type Area = (f32, f32, f32, f32);
@@ -195,10 +195,14 @@ fn sit(ask: &Ask, (w, h): (f32, f32), screen: Area, view: Option<&View>, taken: 
         Place::Around => {}
     }
     let (l, t, r, b) = ask.bounds;
-    // The notch opens over the top middle of the main display.
+    // The notch opens over the middle of the main display, at its top or its bottom.
     let notch = (screen.0 <= 0. && screen.1 <= 0. && screen.2 > 0. && screen.3 > 0.).then(|| {
         let middle = (screen.0 + screen.2) * 0.5;
-        (middle - 240. * u, screen.1, middle + 240. * u, screen.1 + NOTCH as f32 * u)
+        let (top, bottom) = match notch_room() {
+            (above, 0) => (screen.1, screen.1 + above as f32 * u),
+            (_, below) => (screen.3 - below as f32 * u, screen.3),
+        };
+        (middle - 240. * u, top, middle + 240. * u, bottom)
     });
     let meets = |a: Area, b: Area, room: f32| a.0 < b.2 + room && b.0 < a.2 + room && a.1 < b.3 + room && b.1 < a.3 + room;
     let mut best: Option<(f32, Point, f32)> = None;

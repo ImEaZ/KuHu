@@ -173,7 +173,7 @@ fn begin(steps: Vec<Step>) -> Run {
     let plan = Arc::new(Mutex::new(Plan { steps, ..Plan::default() }));
     let desk = Desk::new(UiaEngine::start().unwrap(), None, notes.clone(), app.window).unwrap();
     let shown = Shown::default();
-    let walk = Walk::new(Timed { desk, shown: shown.clone() }, plan.clone(), rx, watch::channel(()).0);
+    let walk = Walk::new(Timed { desk, shown: shown.clone() }, plan.clone(), rx, watch::channel(None).0);
     let thread = std::thread::spawn(move || walk.run());
     Run { app, notes, plan, shown, thread }
 }

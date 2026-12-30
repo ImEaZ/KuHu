@@ -148,12 +148,12 @@ pub(crate) enum Heard {
 
 pub(crate) struct Guide {
     state: Mutex<State>,
-    news: watch::Sender<()>,
+    news: watch::Sender<Option<String>>,
 }
 
 impl Default for Guide {
     fn default() -> Self {
-        Self { state: Mutex::default(), news: watch::channel(()).0 }
+        Self { state: Mutex::default(), news: watch::channel(None).0 }
     }
 }
 
@@ -215,12 +215,17 @@ impl Guide {
     /// Takes everything off the screen and forgets the steps.
     pub fn stop(&self) {
         *self.state.lock() = State::default();
-        let _ = self.news.send(());
+        let _ = self.news.send(None);
     }
 
-    /// Changes whenever the person gets to another step, or the guide ends.
-    pub fn news(&self) -> watch::Receiver<()> {
+    /// Changes whenever the person gets to another step, or the guide ends. It holds what to tell them.
+    pub fn news(&self) -> watch::Receiver<Option<String>> {
         self.news.subscribe()
+    }
+
+    /// Something else to tell the person, such as the answer to a question.
+    pub fn tell(&self, words: &str) {
+        self.news.send_replace(Some(words.to_owned()));
     }
 
     /// How it ended, with a report for the model. Only once for each guide.

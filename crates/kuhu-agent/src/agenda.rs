@@ -192,7 +192,7 @@ pub(crate) fn retires_game(old: &str, request: &str) -> bool {
         .filter(|s| !s.is_empty()).map(|s| if s == "tetros" { "tetris" } else { s })
         .collect::<Vec<_>>().join(" ");
     let old = normalize(old);
-    let next = normalize(request);
+    let next = normalize(kuhu_core::name::called(request).unwrap_or(request));
     let names = ["tetris", "tetrio", "tetr io", "cookie clicker", "cookieclicker"];
     let game = |line: &str, name: &str| format!(" {line} ").contains(&format!(" {name} "));
     if !old.split_whitespace().any(|w| matches!(w, "play" | "playing" | "spil" | "click" | "clicker" | "autoclicker"))
@@ -200,7 +200,7 @@ pub(crate) fn retires_game(old: &str, request: &str) -> bool {
         return false;
     }
     let mut cmd = next.as_str();
-    for prefix in ["yes ", "okay ", "hey ", "skydive ", "dive ", "please ", "can you ", "could you "] {
+    for prefix in ["yes ", "okay ", "please ", "can you ", "could you "] {
         cmd = cmd.strip_prefix(prefix).unwrap_or(cmd);
     }
     if !["stop playing", "stop clicking", "stop the game", "close ", "quit ", "exit ", "luk ", "stop med at spille"].iter()
@@ -1074,8 +1074,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn closing_a_game_retires_the_play_goal_including_paused_copies() {
-        let first = voice(1, "Hey Dive, play some Tetros.");
-        let close = voice(2, "Hey dive, stop playing Tetris and close the tab.");
+        let first = voice(1, "Hey KuHu, play some Tetros.");
+        let close = voice(2, "Hey KuHu, stop playing Tetris and close the tab.");
         assert!(matches!(route(&first, &close), Some(Change::Replace(_))));
         let mut pending = vec!["draw a house", "play Cookie Clicker", &first.text];
         pending.retain(|old| !retires_game(old, &close.text));

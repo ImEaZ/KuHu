@@ -24,16 +24,8 @@ pub fn blocks_requested(input: &SteerEvent) -> bool {
         .trim()
         .trim_end_matches(['.', '!', '?'])
         .to_lowercase();
-    let mut goal = text.trim();
+    let mut goal = kuhu_core::name::called(&text).unwrap_or(text.trim());
     for prefix in [
-        "hey dive, ",
-        "hey dive ",
-        "dive, ",
-        "dive ",
-        "hey skydive, ",
-        "skydive, ",
-        "hey skydive ",
-        "skydive ",
         "please ",
         "could you ",
         "can you ",
@@ -325,7 +317,7 @@ mod tests {
     fn only_a_full_play_request_enables_autonomous_moves() {
         for s in [
             "Go play some Tetris.",
-            "Hey Dive, play some Tetros.",
+            "Hey KuHu, play some Tetros.",
             "play tetris until I say stop",
             "Spil Tetris",
         ] {

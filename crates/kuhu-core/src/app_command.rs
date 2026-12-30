@@ -1,8 +1,9 @@
-//! Spoken or typed commands that control KuHu itself, in English, Indonesian, Romanian and French.
+//! Spoken or typed commands that control KuHu itself, in English, Thai, Indonesian, Romanian and French.
 //!
 //! Only an utterance made up entirely of known commands and polite filler matches, so "stop
 //! listening to music" and "hide the notch and open YouTube" still go to the model.
 use crate::name::SPOKEN_NAMES;
+use crate::thai;
 use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +147,68 @@ const TRAILING: &[&str] = &[
     "sil te plait", "sil vous plait", "stp", "svp", "maintenant", "un peu", "pour linstant", "encore", "merci",
 ];
 
+/// Thai commands. "เลือกอ่าน", "ส่วนคำตอบ" and "ปิดใหม่" are what the speech model often writes for the
+/// words before them.
+const THAI: &[(AppCommand, &[&str])] = &[
+    (StopSpeaking, &["เงียบ", "หยุดพูด", "เลิกพูด", "อย่าพูด", "หยุดอ่าน", "เลิกอ่าน", "เลือกอ่านได้แล้ว", "ไม่ต้องอ่านออกเสียง", "ไม่ต้องอ่านให้ฟัง"]),
+    (HideOutput, &["ซ่อนคำตอบ", "ส่วนคำตอบ", "ปิดคำตอบ", "เอาคำตอบออก", "ซ่อนข้อความ", "ส่วนข้อความ", "อ่านจบแล้ว", "อ่านเสร็จแล้ว"]),
+    (StopListening, &["หยุดฟัง", "เลิกฟัง", "ไม่ต้องฟัง", "ปิดไมค์", "ปิดใหม่", "ปิดไมโครโฟน"]),
+    (OpenWindow, &["เปิดคู่หู", "เปิดหน้าต่างคู่หู", "เปิดตั้งค่าคู่หู", "เปิดการตั้งค่าคู่หู"]),
+];
+const THAI_AFTER: &[&str] = &["ไปก่อน", "ก่อน", "ได้แล้ว", "แล้วก็", "แล้ว", "และ", "เดี๋ยวนี้", "ตอนนี้", "สักครู่", "สักพัก", "แป๊บนึง", "แป๊บหนึ่ง", "ไปเลย"];
+
+/// Words that only end the reading while a reply is read aloud. At any other time they stop the task.
+/// "เลื่อนอ่าน" and "เลือกอ่าน" are what the speech model writes for "เลิกอ่าน".
+const HUSHES: &[&str] = &["เงียบ", "หยุด", "พอแล้ว", "พอได้แล้ว", "พอก่อน", "เลิกอ่าน", "เลื่อนอ่าน", "เลือกอ่าน", "เลิกพูด", "ไม่ต้องอ่าน", "ไม่ต้องหา", "ไม่ต้องพูด", "อย่าพูด", "stop", "quiet", "shush", "enough"];
+const HUSH_BEFORE: &[&str] = &["ต้อง", "okay", "ok", "please", "that's", "be"];
+const HUSH_AFTER: &[&str] = &["อ่าน", "พูด", "ออกเสียง", "ให้ฟัง", "ได้", "ซะ", "เถอะ", "reading", "talking", "speaking", "it", "that", "now", "please", "thanks", "thank you"];
+
+/// Whether `heard` is someone who wants KuHu to stop reading `spoken` aloud. That is all they say, up to a
+/// few letters of KuHu's own voice behind it. In a longer sentence the word has another meaning, as in
+/// "หยุดพักผ่อน" (a holiday), and a word that KuHu reads itself doesn't count.
+pub fn hushes(heard: &str, spoken: &str) -> bool {
+    fn after<'a>(text: &'a str, words: &[&str]) -> Option<&'a str> {
+        words.iter().find_map(|w| crate::name::spoken_after(text, w)).map(thai::trim)
+    }
+    let hushes: Vec<&str> = HUSHES.iter().copied().filter(|w| !thai::has(spoken, w)).collect();
+    let mut rest = thai::trim(crate::name::after_name(heard).map_or(heard, |(rest, _)| rest));
+    let mut told = false;
+    while !rest.is_empty() {
+        rest = if let Some(next) = after(rest, &hushes) {
+            told = true;
+            next
+        } else if let Some(next) = after(rest, if told { HUSH_AFTER } else { HUSH_BEFORE })
+            .or_else(|| after(rest, if told { THAI_AFTER } else { &[] }))
+            .or_else(|| thai::after_politeness(rest).map(thai::trim))
+        {
+            next
+        } else {
+            return told && rest.chars().filter(|c| c.is_alphabetic()).count() <= 4;
+        };
+    }
+    told
+}
+
+/// The commands of a Thai sentence and what is left of it when the known words are used up.
+fn scan_thai(raw: &str) -> (Vec<AppCommand>, &str) {
+    let (mut rest, mut commands) = (thai::trim(raw), Vec::new());
+    loop {
+        let phrase = THAI.iter().flat_map(|(command, all)| all.iter().map(move |p| (*command, p)))
+            .filter_map(|(command, p)| Some((command, thai::after(rest, p)?))).min_by_key(|(_, after)| after.len());
+        rest = thai::trim(if let Some((command, after)) = phrase {
+            commands.push(command);
+            after
+        } else if let Some(after) = thai::after_politeness(rest).or_else(|| {
+            THAI_AFTER.iter().filter(|_| !commands.is_empty()).find_map(|w| thai::after(rest, w))
+        }) {
+            after
+        } else {
+            return (commands, rest);
+        });
+        if rest.is_empty() { return (commands, rest); }
+    }
+}
+
 struct Scan {
     commands: Vec<AppCommand>,
     /// Whatever is left once the known words are used up.
@@ -196,6 +259,10 @@ fn scan(raw: &str) -> Scan {
 
 /// The app commands in a complete utterance, in order, or `None` if it asks for anything else.
 pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
+    if thai::has_thai(raw) {
+        let (commands, rest) = scan_thai(raw);
+        return (rest.is_empty() && !commands.is_empty()).then_some(commands);
+    }
     let scan = scan(raw);
     (scan.rest.is_empty() && !scan.dangling && !scan.commands.is_empty()).then_some(scan.commands)
 }
@@ -203,6 +270,10 @@ pub fn parse(raw: &str) -> Option<Vec<AppCommand>> {
 /// Whether unfinished speech could still turn out to be only app commands. Until that is settled
 /// it must not start a task, and "stop listening" must not act before "... to music" is heard.
 pub fn may_become(raw: &str) -> bool {
+    if thai::has_thai(raw) {
+        let (_, rest) = scan_thai(raw);
+        return rest.is_empty() || THAI.iter().flat_map(|(_, all)| *all).any(|p| thai::after(p, rest).is_some());
+    }
     let scan = scan(raw);
     if scan.rest.is_empty() {
         return raw.chars().any(char::is_alphanumeric);
@@ -260,6 +331,18 @@ mod tests {
             ("Tu peux couper ton micro ?", vec![StopListening]),
             ("Cache le notch", vec![HideNotch]),
             ("Affiche l'encoche", vec![ShowNotch]),
+            ("เงียบหน่อยครับ", vec![StopSpeaking]),
+            ("เงียบๆ", vec![StopSpeaking]),
+            ("หยุดพูดก่อน", vec![StopSpeaking]),
+            ("คู่หู หยุดอ่านได้แล้ว", vec![StopSpeaking]),
+            ("เลือกอ่านได้แล้ว", vec![StopSpeaking]),
+            ("ซ่อนคำตอบให้หน่อย", vec![HideOutput]),
+            ("อ่านจบแล้วครับ", vec![HideOutput]),
+            ("หยุดอ่านแล้วซ่อนคำตอบด้วย", vec![StopSpeaking, HideOutput]),
+            ("หยุดฟังแป๊บนึง", vec![StopListening]),
+            ("ไม่ต้องฟังแล้วครับ", vec![StopListening]),
+            ("ช่วยปิดไมค์ให้หน่อย", vec![StopListening]),
+            ("เปิดคู่หู", vec![OpenWindow]),
             ("Ouvre tes paramètres", vec![OpenWindow]),
         ] {
             assert_eq!(parse(text), Some(want), "{text}");
@@ -300,6 +383,17 @@ mod tests {
             "Open settings",
             "Hide the notch and open YouTube",
             "Stop listening and",
+            "หยุด",
+            "หยุดฟังเพลง",
+            "หยุดอ่านข่าวแล้วเปิดเพลง",
+            "อย่าเพิ่งหยุดฟัง",
+            "เงียบจัง",
+            "ปิดเสียง",
+            "ปิดคำตอบแล้วเปิด YouTube",
+            "คำตอบคืออะไร",
+            "ซ่อนแถบงาน",
+            "เปิดคู่มือ",
+            "ครับ",
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
@@ -307,14 +401,32 @@ mod tests {
 
     #[test]
     fn unfinished_app_commands_are_recognised_without_holding_back_other_requests() {
-        for text in ["Hide", "Hide the no", "Could you ask the app", "Stop listening and hide the", "Hide the notch for", "Berhenti dengerin dan"] {
+        for text in ["Hide", "Hide the no", "Could you ask the app", "Stop listening and hide the", "Hide the notch for", "Berhenti dengerin dan", "ช่วยซ่อน", "หยุด", "เปิดคู่"] {
             assert!(may_become(text), "{text}");
         }
         for text in ["", "Open YouTube", "Open calculator", "Close the tab", "Scroll down", "Show me the weather",
             "Stop listening to music", "Hide the notch and open YouTube", "Buka YouTube", "Can you find",
-            "Deschide YouTube", "Oprește muzica", "Arată-mi vremea"] {
+            "Deschide YouTube", "Oprește muzica", "Arată-mi vremea", "เปิดยูทูป", "เปิดเครื่องคิดเลข", "ปิดแท็บ", "หยุดเพลง"] {
             assert!(!may_become(text), "{text}");
         }
+    }
+
+    #[test]
+    fn a_stop_word_ends_the_reading_when_it_is_all_that_someone_says() {
+        let spoken = "ปุ่มนี้ใช้บันทึกไฟล์ที่กำลังแก้ไขอยู่";
+        for heard in [
+            "หยุด", "เงียบ", "เงียบหน่อย", "เงียบก่อน", "พอแล้วครับ", "ไม่ต้องอ่านแล้ว", "ไม่ต้องหาแล้ว", "เลื่อนอ่านได้แล้ว", "เลิกอ่านได้แล้ว", "หยุดพูดแล้วก็หยุดอ่าน", "เฮ้ คู่หู หยุดอ่านก่อน", "โอเค พอแล้ว ขอบ",
+            "หยุดอ่านออกเสียงได้แล้ว", "เงียบเลย", "Stop.", "stop please", "Okay, stop reading now", "That's enough",
+        ] {
+            assert!(hushes(heard, spoken), "{heard}");
+        }
+        for heard in [
+            "", "ปุ่มนี้ใช้บันทึกไฟล์", "ที่กำลังแก้ไขอยู่", "หยุดพักผ่อนนะ", "แผนวันหยุดพักผ่อน", "วันหยุดนี้ไปไหน", "สามารถหยุดอย่างสมบูรณ์", "ไม่หยุด", "nonstop", "stopwatch", "stop the car over there",
+        ] {
+            assert!(!hushes(heard, spoken), "{heard}");
+        }
+        assert!(!hushes("หยุด", "กดปุ่ม **หยุด** เพื่อพักวิดีโอ"), "KuHu reads that word itself");
+        assert!(hushes("เงียบ", "กดปุ่ม **หยุด** เพื่อพักวิดีโอ"));
     }
 
     #[test]

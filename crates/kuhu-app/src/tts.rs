@@ -1,16 +1,27 @@
-//! Optional Windows speech. Only the final answer goes to the local process, through stdin.
+//! Reads replies aloud on Windows, with voices on this computer. Windows itself has one for Thai and one
+//! for English, and a reply in English alone goes to Piper if that is installed.
 use crate::install::piper;
 use anyhow::{anyhow, ensure, Result};
-use kuhu_voice::{SpeechFeedbackGuard, VoiceEngine};
-use std::{path::Path, process::Stdio, time::Duration};
+use kuhu_voice::{SpeechFeedbackGuard, SpokenLanguage, VoiceEngine, WindowsVoices};
+use std::{path::Path, process::Stdio, sync::{Arc, LazyLock}, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, watch},
 };
+use words::Piece;
+
+mod words;
+
+/// The voices for Thai and English that Windows has, such as "Pattara" and "Mark".
+pub static VOICES: LazyLock<[Option<String>; 2]> = LazyLock::new(|| {
+    let voices = WindowsVoices::installed().ok();
+    [SpokenLanguage::Thai, SpokenLanguage::English].map(|language| voices.as_ref()?.name(language))
+});
 
 /// A single consumer owns the speaker. A new request supersedes the previous answer.
+#[derive(Clone)]
 pub struct Speaker {
-    pending: watch::Sender<Option<String>>,
+    pending: Arc<watch::Sender<Option<String>>>,
     guard: SpeechFeedbackGuard,
 }
 
@@ -24,16 +35,13 @@ impl Speaker {
                     continue;
                 };
                 let guard = voice.speech_guard();
-                let Ok(dir) = piper::directory() else {
-                    continue;
-                };
-                if !piper::ready(&dir) {
+                if words::pieces(&text).is_empty() {
                     continue;
                 }
                 let Some(spoken) = guard.begin_utterance(&text, 0) else {
                     continue;
                 };
-                // A new task may have replaced the reply during the disk checks.
+                // A new task may have replaced the reply already.
                 if requests.has_changed().unwrap_or(true) {
                     guard.cancel_on_barge_in();
                     continue;
@@ -45,7 +53,7 @@ impl Speaker {
                 let device =
                     tokio::task::spawn_blocking(move || kuhu_voice::play_speech(rx, active));
                 let result = tokio::select! {
-                    result = synthesize(&dir,&spoken,tx) => result,
+                    result = speak(words::pieces(&spoken), tx) => result,
                     _ = interrupted(guard) => Ok(()),
                 };
                 if let Err(e) = result {
@@ -58,7 +66,7 @@ impl Speaker {
                 crate::notch::wake();
             }
         });
-        Self { pending, guard }
+        Self { pending: Arc::new(pending), guard }
     }
 
     pub fn stop(&self) {
@@ -66,12 +74,34 @@ impl Speaker {
         self.guard.cancel_on_barge_in();
     }
 
+    /// Reads `answer` instead of what is being read now.
     pub fn read(&self, answer: &str) {
         if self.guard.mode() != kuhu_core::VoiceFeedbackMode::Silent && !answer.trim().is_empty()
         {
+            self.guard.cancel_on_barge_in();
             self.pending.send_replace(Some(answer.to_owned()));
         }
     }
+}
+
+async fn speak(pieces: Vec<Piece>, audio: mpsc::Sender<Vec<i16>>) -> Result<()> {
+    if pieces.iter().all(|p| p.language == SpokenLanguage::English) {
+        let dir = piper::directory()?;
+        if piper::ready(&dir) {
+            let text = pieces.into_iter().map(|p| p.words).collect::<Vec<_>>().join("\n");
+            return synthesize(&dir, &text, audio).await;
+        }
+    }
+    tokio::task::spawn_blocking(move || {
+        let voices = WindowsVoices::installed()?;
+        for piece in pieces {
+            // Without a Thai voice the English words alone would make no sense.
+            let mut sound = voices.read(&piece.words, piece.language)?;
+            sound.resize(sound.len() + piece.pause * 16, 0);
+            if audio.blocking_send(sound).is_err() { break; }
+        }
+        Ok(())
+    }).await?
 }
 
 async fn interrupted(guard: &SpeechFeedbackGuard) {
@@ -164,6 +194,32 @@ async fn synthesize(dir: &Path, text: &str, audio: mpsc::Sender<Vec<i16>>) -> Re
     };
     tokio::try_join!(write, read)?;
     ensure!(child.wait().await?.success(), "Piper exited with an error");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a Windows with a Thai voice. KUHU_SPEAK is a text file, and the sound goes next to it"]
+async fn a_reply_becomes_sound() -> Result<()> {
+    let file = std::path::PathBuf::from(std::env::var_os("KUHU_SPEAK").ok_or_else(|| anyhow!("no KUHU_SPEAK"))?);
+    for (i, reply) in std::fs::read_to_string(&file)?.split("\n\n").enumerate() {
+        let (tx, mut rx) = mpsc::channel(6);
+        let start = std::time::Instant::now();
+        let (mut first, mut sound) = (None, Vec::<i16>::new());
+        let play = async {
+            while let Some(block) = rx.recv().await {
+                first.get_or_insert_with(|| start.elapsed());
+                sound.extend(block);
+            }
+            Ok(())
+        };
+        tokio::try_join!(speak(words::pieces(reply), tx), play)?;
+        println!("{i}: first sound after {first:?}, all of {:.1} s after {:?}", sound.len() as f32 / 16_000., start.elapsed());
+        ensure!(sound.len() > 4000);
+        let size = sound.len() as u32 * 2;
+        let mut wav = [&b"RIFF"[..], &(size + 36).to_le_bytes(), b"WAVEfmt \x10\0\0\0\x01\0\x01\0", &16_000u32.to_le_bytes(), &32_000u32.to_le_bytes(), b"\x02\0\x10\0data", &size.to_le_bytes()].concat();
+        wav.extend(sound.iter().flat_map(|s| s.to_le_bytes()));
+        std::fs::write(file.with_file_name(format!("reply-{i}.wav")), wav)?;
+    }
     Ok(())
 }
 

@@ -1,5 +1,6 @@
 use kuhu_core::VoiceFeedbackMode;
 use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,37 @@ struct FeedbackState {
     last_spoken_text: String,
     echo_suppress_until: Option<Instant>,
     cancel_count: u64,
+}
+
+/// How loud KuHu's own voice comes back through the microphone, to notice when someone speaks over it.
+/// Given both, the speech model follows the reply and mostly leaves out what was said in between.
+#[derive(Default)]
+pub(crate) struct OwnVoice {
+    /// The last six seconds, in decibels.
+    levels: VecDeque<f32>,
+    louder: u8,
+}
+
+impl OwnVoice {
+    /// Whether the next 32 ms, with this level, are someone speaking over the reading. One loud syllable
+    /// of the reading itself isn't enough.
+    pub fn is_topped(&mut self, rms: f32) -> bool {
+        let level = 20. * rms.max(1e-5).log10();
+        let mut usual: Vec<f32> = self.levels.iter().copied().collect();
+        usual.sort_by(f32::total_cmp);
+        let louder = usual.len() >= 20 && level > usual[usual.len() * 4 / 5] + 4.;
+        self.louder = if louder { (self.louder + 1).min(6) } else { self.louder.saturating_sub(1) };
+        if self.levels.len() == 190 {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(level);
+        louder && self.louder >= 3
+    }
+
+    pub fn forget(&mut self) {
+        self.levels.clear();
+        self.louder = 0;
+    }
 }
 
 /// An isolated "shush" is sometimes transcribed as a name. Only consider
@@ -153,8 +185,10 @@ impl SpeechFeedbackGuard {
 
     pub fn finish_utterance(&self) {
         let mut g = self.state.lock();
-        g.speaking = false;
-        g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
+        // Someone who stopped it has settled that already.
+        if std::mem::take(&mut g.speaking) {
+            g.echo_suppress_until = Some(Instant::now() + Duration::from_millis(260));
+        }
     }
 
     /// Immediately cancels spoken output when the user interrupts / barges in.
@@ -169,6 +203,19 @@ impl SpeechFeedbackGuard {
             g.cancel_count += 1;
         }
         was_speaking
+    }
+
+    /// Stops the reading because the user has pressed the key to talk. What they say next is for KuHu,
+    /// also when it comes at once.
+    pub fn make_way(&self) {
+        self.cancel_on_barge_in();
+        self.state.lock().echo_suppress_until = None;
+    }
+
+    /// Whether someone says to stop reading. Words of the reply that is being read don't count.
+    pub fn is_told_to_stop(&self, heard: &str) -> bool {
+        let g = self.state.lock();
+        g.speaking && kuhu_core::app_command::hushes(heard, &g.last_spoken_text)
     }
 
     /// Gate the entire mic utterance, including audio already in the capture buffer.
@@ -210,6 +257,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn someone_louder_than_the_reading_is_heard_over_it() {
+        // Syllables of KuHu's own voice between 0.004 and 0.01, or a quiet room with headphones on.
+        let reading = |i: usize| 0.004 + 0.006 * (i as f32 * 0.9).sin().abs();
+        for usual in [&reading as &dyn Fn(usize) -> f32, &|_| 0.0003] {
+            let mut own = OwnVoice::default();
+            assert!((0..300).all(|i| !own.is_topped(usual(i))));
+            assert!(!own.is_topped(0.03), "one loud syllable");
+            assert!((0..20).all(|i| !own.is_topped(usual(i))));
+            let heard = (0..10).filter(|_| own.is_topped(0.03)).count();
+            assert_eq!(heard, 8, "from the third frame on");
+            own.forget();
+            assert!((0..19).all(|_| !own.is_topped(0.03)), "nothing to compare it with yet");
+        }
+    }
+
+    #[test]
     fn full_replies_are_preserved_and_echo_is_gated_past_playback() {
         let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
         let text = "Please explain this. ".repeat(100);
@@ -220,6 +283,30 @@ mod tests {
         assert!(guard.suppress_commands());
         guard.finish_utterance();
         assert!(!guard.is_speaking() && guard.suppress_commands());
+    }
+
+    #[test]
+    fn a_stop_word_counts_only_while_reading_and_when_it_is_not_read_aloud_itself() {
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
+        assert!(!guard.is_told_to_stop("หยุด"), "nothing is being read");
+        guard.begin_utterance("ปุ่มนี้ใช้บันทึกไฟล์ที่กำลังแก้ไขอยู่", 0);
+        for heard in ["หยุด", "เงียบหน่อย", "พอแล้ว", "Stop."] {
+            assert!(guard.is_told_to_stop(heard), "{heard}");
+        }
+        assert!(!guard.is_told_to_stop("ปุ่มนี้ใช้บันทึกไฟล์"));
+        guard.cancel_on_barge_in();
+        guard.begin_utterance("กดปุ่ม **หยุด** เพื่อพักวิดีโอ", 0);
+        assert!(!guard.is_told_to_stop("กดปุ่มหยุด"));
+        assert!(guard.is_told_to_stop("เงียบ"));
+    }
+
+    #[test]
+    fn pressing_the_key_to_talk_ends_the_reading_and_its_echo_guard() {
+        let guard = SpeechFeedbackGuard::new(VoiceFeedbackMode::Conversational);
+        guard.begin_utterance("A long answer", 2000);
+        guard.make_way();
+        guard.finish_utterance();
+        assert!(!guard.is_speaking() && !guard.suppress_commands());
     }
 
     #[test]

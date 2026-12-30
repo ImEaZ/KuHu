@@ -311,6 +311,18 @@ impl AgentHarness {
         self.live_status.read().clone()
     }
 
+    /// What to read aloud while a task is still running: each step of a guide, and answers in between.
+    /// The answer at the end of a task comes with its outcome.
+    pub fn words_in_between(&self) -> tokio::sync::watch::Receiver<Option<String>> {
+        self.executor.guide.news()
+    }
+
+    /// Answers something while the task goes on.
+    fn answer_in_between(&self, words: &str) {
+        self.live_status.write().publish_reply(words);
+        self.executor.guide.tell(words);
+    }
+
     pub fn set_status_text(&self, text: impl Into<String>) {
         self.live_status.write().status_text = text.into();
     }
@@ -865,7 +877,7 @@ impl AgentHarness {
                             total_history_turns += 1;
                             self.executor.memory.append_session_turn(&input.text, &final_summary);
                             log("Interruption completed", &final_summary);
-                            self.live_status.write().publish_reply(&final_summary);
+                            self.answer_in_between(&final_summary);
                         } else {
                             log("Discarded current task", &input.text);
                         }
@@ -2653,6 +2665,9 @@ impl AgentHarness {
                 if let Some(point) = input.pointer {
                     let context = crate::point::describe(point, last_snap.as_ref(), &cfg, &self.executor.uia).await;
                     turn_prompt.push_str(&context);
+                    if guide.is_on() {
+                        turn_prompt.push_str("Or they mean what your guide marks. Go by their question.\n");
+                    }
                 }
             }
             if !steer_notes.is_empty() {
@@ -4162,11 +4177,8 @@ impl AgentHarness {
                                 &summary,
                             ),
                         );
-                        {
-                            let mut st = self.live_status.write();
-                            st.publish_reply(&summary);
-                            st.begin_tool("watch_dom", &serde_json::Value::Null);
-                        }
+                        self.answer_in_between(&summary);
+                        self.live_status.write().begin_tool("watch_dom", &serde_json::Value::Null);
                         let args = serde_json::json!({"ms": 15000, "until_change": true});
                         let watched = tokio::select! {
                             biased;
@@ -6001,7 +6013,7 @@ impl AgentHarness {
             *ending = Some(words);
             return;
         }
-        self.live_status.write().publish_reply(&words);
+        self.answer_in_between(&words);
         history.push(SessionTurn { goal: input.text.clone(), summary: words });
     }
 

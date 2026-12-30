@@ -275,9 +275,9 @@ pub struct VoiceConfig {
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
     pub always_listening: bool,
-    /// Keep local recognition in command-only standby when normal listening is off.
-    #[serde(default)]
-    pub wake_on_hey_dive: bool,
+    /// Keep local recognition in command-only standby when normal listening is off, and start when someone says the name.
+    #[serde(default, alias = "wake_on_hey_dive")]
+    pub wake_on_name: bool,
     /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
@@ -378,7 +378,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: true,
             always_listening: false,
-            wake_on_hey_dive: false,
+            wake_on_name: false,
             input_device: None,
             raw_microphone: false,
             transcribe_dll_path,
@@ -433,6 +433,16 @@ impl SpeechModel {
     ];
     /// Retired speech models kept accessible via the Legacy models dropdown for existing users.
     pub const LEGACY: [Self; 1] = [Self::Moonshine];
+
+    /// The app's name as this model understands it.
+    pub fn wake_word(self) -> &'static str {
+        if self == Self::TyphoonThai { "คู่หู" } else { "Hey KuHu" }
+    }
+
+    /// What ends a reading aloud, in a language that this model understands.
+    pub fn stop_word(self) -> &'static str {
+        if self == Self::TyphoonThai { "เงียบ" } else { "quiet" }
+    }
 
     pub fn is_legacy(self) -> bool {
         matches!(self, Self::Moonshine)
@@ -1254,7 +1264,7 @@ mod tests {
         assert_eq!(cfg.voice.steer_word_stride, 3);
         assert!(cfg.voice.contextual_correction);
         assert!(!cfg.voice.speaker_filter_enabled);
-        assert!(!cfg.voice.wake_on_hey_dive);
+        assert!(!cfg.voice.wake_on_name);
         assert_eq!(cfg.voice.feedback_mode, VoiceFeedbackMode::Silent);
         assert!(cfg.streaming_execution);
         assert_eq!(cfg.pointer_independent_mode, cfg!(windows));

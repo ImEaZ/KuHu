@@ -8,9 +8,11 @@ pub(super) fn composer(s: &CompanionState, k: &Kit, stack: bool) -> El {
         ButtonSkin::for_variant(k, ButtonVariant::GhostMuted).icon(text_muted()).ink(text_muted())
     };
 
+    let mut letters = inter_style(15., 440.).lh(22.);
+    if kuhu_core::thai::has_thai(&s.goal_edit.text) { letters = letters.tracking(0.); }
     let input = TextInput::new(&s.goal_edit)
         .width(None)
-        .height(38.).plain().text_style(inter_style(15., 440.).lh(22.))
+        .height(38.).plain().text_style(letters)
         .placeholder(if s.live_status.running { "Add a correction…" } else { "Describe a task…" })
         .on_edit(|s: &mut CompanionState| &mut s.goal_edit)
         .on_change(|s: &mut CompanionState, _| s.handle_goal_changed())

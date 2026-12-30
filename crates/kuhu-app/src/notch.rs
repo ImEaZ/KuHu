@@ -112,6 +112,8 @@ struct NotchRows<'a> {
     show_compact_output: bool,
     reading_aloud: bool,
     monitoring: bool,
+    /// What to say to end the reading.
+    stop_word: &'a str,
     output_page: usize,
     reply_lines: &'a [String],
     network_badge: Option<&'a str>,
@@ -409,6 +411,7 @@ pub fn dismiss_output() {
         st.hovered_hide = false;
         st.expanded_row = None;
     }
+    kuhu_cursor::clear_caption();
 }
 
 fn is_effective_compact(st: &NotchWindowState, running: bool, listening: bool, output_fresh: bool, cli_booting: bool) -> bool {
@@ -978,6 +981,7 @@ fn tick_notch_animation(hwnd: Window) {
             output_page: st.output_page,
             reading_aloud: st.shared.voice.speech_guard().is_speaking(),
             monitoring: voice.monitoring,
+            stop_word: kuhu_core::SpeechModel::from_path(&st.shared.config.read().voice.stt_model_path).stop_word(),
             show_compact_output: compact && compact_output_visible,
             partial: voice.partial_transcript.trim(),
             network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
@@ -1061,6 +1065,7 @@ fn render_and_present(hwnd: Window) {
         let cfg = st.shared.config.read();
         (cfg.hide_notch, cfg.floating_notch || cfg.bottom_notch, cfg.bottom_notch)
     };
+    kuhu_cursor::set_notch_below(bottom);
     if hidden {
         st.press_origin = None;
         st.motion.pressed = false;
@@ -1123,6 +1128,7 @@ fn render_and_present(hwnd: Window) {
         output_page: st.output_page,
         reading_aloud: st.shared.voice.speech_guard().is_speaking(),
         monitoring: voice.monitoring,
+        stop_word: kuhu_core::SpeechModel::from_path(&st.shared.config.read().voice.stt_model_path).stop_word(),
         show_compact_output: compact && compact_output_visible,
         partial: voice.partial_transcript.trim(),
         network_badge: live.offline_retry.as_deref().or(live.network_badge.as_deref()),
@@ -1209,8 +1215,8 @@ fn resolve_compact_phase<'a>(rows: &'a NotchRows<'a>) -> (CompactPhase, &'a str,
         };
     }
     if rows.reading_aloud {
-        let hint = if rows.listening || rows.monitoring { "Say “quiet” to stop" } else { "" };
-        return (CompactPhase::Speaking, "Reading aloud", hint.into());
+        let hint = if rows.listening || rows.monitoring { format!("Say “{}” to stop", rows.stop_word) } else { String::new() };
+        return (CompactPhase::Speaking, "Reading aloud", hint);
     }
     if rows.speaking {
         #[cfg(target_os = "linux")]
@@ -2192,6 +2198,7 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
         output_page: 0,
         reading_aloud: false,
         monitoring: false,
+        stop_word: "quiet",
         show_compact_output: false,
         partial: "",
         network_badge: None,
@@ -2209,6 +2216,7 @@ fn compact_notch_prioritizes_cli_startup_speaking_and_active_phases() {
     assert_eq!(resolve_compact_phase(&NotchRows { listening: false, ..base }).1, "Muted");
     assert_eq!(resolve_compact_phase(&NotchRows { listening: false, monitoring: true, ..base }).1, "Standby");
     assert_eq!(resolve_compact_phase(&NotchRows { reading_aloud: true, ..base }).1, "Reading aloud");
+    assert_eq!(resolve_compact_phase(&NotchRows { reading_aloud: true, stop_word: "เงียบ", ..base }).2, "Say “เงียบ” to stop");
     let retry = NotchRows {
         running: true,
         activity: Activity::Thinking,
@@ -2525,6 +2533,7 @@ pub fn preview(path: &str) -> Result<()> {
         output_page: 0,
         reading_aloud: false,
         monitoring: false,
+        stop_word: "quiet",
         show_compact_output: false,
         partial: "",
         network_badge: None,
@@ -2589,11 +2598,16 @@ pub fn preview(path: &str) -> Result<()> {
 
     );
     debug_assert!(compact_output_lines(answer, regular, 1.5).len() > REPLY_PAGE_LINES);
+    let thai = "ปุ่มนี้ใช้บันทึกไฟล์ที่กำลังแก้ไขอยู่ ถ้ายังไม่เคยตั้งชื่อไฟล์ โปรแกรมจะถามก่อนว่าจะเก็บไว้ที่ไหน กด Ctrl + S ก็ได้ผลเหมือนกัน";
     let compact_samples = [
         ("reading", NotchRows {
             compact: true, listening: false, running: false, speaking: false,
             reading_aloud: true, monitoring: true, output: answer, show_compact_output: true, ..rows
         }, compact_output_target_h(answer, true, regular, 1.5)),
+        ("reading-thai", NotchRows {
+            compact: true, listening: false, running: false, speaking: false, stop_word: "เงียบ",
+            reading_aloud: true, monitoring: true, output: thai, show_compact_output: true, ..rows
+        }, compact_output_target_h(thai, true, regular, 1.5)),
         ("reply", NotchRows {
             compact: true, listening: false, running: false, speaking: false,
             output: answer, show_compact_output: true, ..rows

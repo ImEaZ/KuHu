@@ -3,7 +3,7 @@ mod card;
 
 use crate::annotate::toward;
 use crate::panel::{Panel, caption_screen_at, escape_down, next_frame, pump_messages};
-use crate::placement::{self, CELL, NOTCH, ScreenMap};
+use crate::placement::{self, CELL, ScreenMap};
 use crate::screenshot::capture_without;
 use crate::words::{JOINT, mark_thai_words};
 use card::{Card, MARGIN, MAX_LINES, even_column, lines, size};
@@ -398,7 +398,7 @@ fn place_on(
             let (rows, widest) = lines(text, width);
             let (w, h) = size(widest, rows.len());
             let spare = (bottom - top - h as i32).max(0);
-            let (x, y) = (left + (right - left - w as i32) / 2, top + (spare / 3).max(NOTCH).min(spare));
+            let (x, y) = (left + (right - left - w as i32) / 2, top + (spare / 3).max(placement::notch_room().0).min(spare));
             (!rows.is_empty()).then_some((Spot { x, y, width, light: false }, rows.len()))
         });
     };
@@ -513,7 +513,7 @@ mod tests {
             let map = ScreenMap::new(&vec![level; 400 * 300 * 4], 400, 300).unwrap();
             let place = place_on(screen, Some(&map), "The answer is 42.", false, None).unwrap();
             assert_eq!(place.0.light, level == 12, "a light shape on a dark screen");
-            assert!(place.0.x >= x && place.0.y >= y + NOTCH);
+            assert!(place.0.x >= x && place.0.y >= y + placement::NOTCH);
             assert_eq!(place_on(screen, Some(&map), "The answer is 42.", false, Some(place)), Some(place));
         }
     }

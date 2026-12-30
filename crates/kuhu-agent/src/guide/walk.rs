@@ -75,7 +75,7 @@ pub(super) struct Walk<S> {
     screen: S,
     plan: Arc<Mutex<Plan>>,
     notes: mpsc::Receiver<Note>,
-    news: watch::Sender<()>,
+    news: watch::Sender<Option<String>>,
     down: Option<Button>,
     last_click: Option<((i32, i32), Instant)>,
     /// Clicks since the last step was done.
@@ -88,7 +88,7 @@ pub(super) struct Walk<S> {
 }
 
 impl<S: Screen> Walk<S> {
-    pub fn new(screen: S, plan: Arc<Mutex<Plan>>, notes: mpsc::Receiver<Note>, news: watch::Sender<()>) -> Self {
+    pub fn new(screen: S, plan: Arc<Mutex<Plan>>, notes: mpsc::Receiver<Note>, news: watch::Sender<Option<String>>) -> Self {
         Self { screen, plan, notes, news, down: None, last_click: None, clicks: Vec::new(), ahead: None, returns: 0, away: Duration::from_secs(180) }
     }
 
@@ -102,7 +102,7 @@ impl<S: Screen> Walk<S> {
                 continue;
             };
             self.plan.lock().at = index;
-            let _ = self.news.send(());
+            let _ = self.news.send(Some(step.say.clone()));
             index = match self.one(index, &step) {
                 Went::On => index + 1,
                 Went::To(other) => other,
@@ -112,7 +112,7 @@ impl<S: Screen> Walk<S> {
             };
         };
         self.plan.lock().end = Some(end);
-        let _ = self.news.send(());
+        let _ = self.news.send(None);
     }
 
     fn step(&self, index: usize) -> Option<Step> {
@@ -277,6 +277,7 @@ impl<S: Screen> Walk<S> {
                     called = now;
                     if hidden { self.screen.scroll_to(step) }
                     if let Some(mark) = mark { self.screen.call(mark) }
+                    let _ = self.news.send(Some(step.say.clone()));
                 }
                 Ok(Note::Ahead(i, found)) if i == index + 1 => {
                     waiting = false;
@@ -604,6 +605,7 @@ mod tests {
         window: Arc<Mutex<Window>>,
         plan: Arc<Mutex<Plan>>,
         notes: mpsc::Sender<Note>,
+        news: watch::Receiver<Option<String>>,
         thread: Option<std::thread::JoinHandle<()>>,
     }
 
@@ -625,9 +627,10 @@ mod tests {
         let window = Arc::new(Mutex::new(Window { controls, ..Window::default() }));
         let plan = Arc::new(Mutex::new(Plan { steps, open, ..Plan::default() }));
         let (notes, rx) = mpsc::channel();
-        let mut walk = Walk::new(Fake { window: window.clone(), notes: notes.clone() }, plan.clone(), rx, watch::channel(()).0);
+        let (news, told) = watch::channel(None);
+        let mut walk = Walk::new(Fake { window: window.clone(), notes: notes.clone() }, plan.clone(), rx, news);
         walk.away = ms(400);
-        Person { window, plan, notes, thread: Some(std::thread::spawn(move || walk.run())) }
+        Person { window, plan, notes, news: told, thread: Some(std::thread::spawn(move || walk.run())) }
     }
 
     impl Person {
@@ -689,6 +692,29 @@ mod tests {
         let (end, log) = p.end();
         assert_eq!(end, Some(End::Done));
         assert_eq!(log, ["1/4 Click File", "done", "2/4 Click Export", "done", "3/4 Type report", "done", "4/4 Click Save", "done"]);
+    }
+
+    #[test]
+    fn each_step_is_told_once_and_again_when_asked() {
+        let p = start(&[("File", FILE), ("Save", SAVE)], vec![click("File"), click("Save")], false);
+        let mut news = p.news.clone();
+        let mut told = |want: Option<&str>| {
+            let began = Instant::now();
+            while !news.has_changed().unwrap_or(true) {
+                assert!(began.elapsed() < Duration::from_secs(5), "{want:?}");
+                std::thread::sleep(ms(4));
+            }
+            assert_eq!(news.borrow_and_update().as_deref(), want);
+        };
+        told(Some("Click File"));
+        p.sees("Click File");
+        p.notes.send(Note::Say(Order::Again)).unwrap();
+        told(Some("Click File"));
+        p.notes.send(Note::Say(Order::Next)).unwrap();
+        told(Some("Click Save"));
+        p.notes.send(Note::Say(Order::Next)).unwrap();
+        told(None);
+        assert_eq!(p.end().0, Some(End::Done));
     }
 
     #[test]

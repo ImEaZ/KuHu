@@ -2,12 +2,12 @@
 mod replay;
 
 use crate::corrector::ContextSpeechCorrector;
-use crate::ffi::TranscribeEngine;
+use crate::ffi::{Expected, TranscribeEngine};
 use crate::resampler::Resampler16k;
 use crate::ring::AudioRingBuffer;
 use crate::silero::VadEngine;
 use crate::speaker::{SpeakerProfile, SpeakerVerifier};
-use crate::speech_out::SpeechFeedbackGuard;
+use crate::speech_out::{OwnVoice, SpeechFeedbackGuard};
 use crate::steerer::{classify_speech_signal, IncrementalWordSteerer, SteerDecision};
 use anyhow::{anyhow, Result};
 use kuhu_core::{SteerEvent, SteerSignal, SteeringHub, VoiceConfig};
@@ -45,7 +45,8 @@ enum VoiceCmd {
     MonitorFeedback,
     StartListening,
     StopListening,
-    FinishListening,
+    /// The key was let go at this moment.
+    FinishListening(Instant),
     SetDevice(Option<String>),
     Shutdown,
 }
@@ -203,7 +204,7 @@ impl VoiceEngine {
     }
 
     pub fn start_listening(&self) {
-        self.speech_guard.cancel_on_barge_in();
+        self.speech_guard.make_way();
         self.listening_flag.store(true, Ordering::SeqCst);
         let _ = self.tx.send(VoiceCmd::StartListening);
     }
@@ -211,7 +212,7 @@ impl VoiceEngine {
     /// Unlike cancellation, key release must pass the tail through normal
     /// transcription, speaker verification, echo and cancellation checks.
     pub fn finish_listening(&self) {
-        let _ = self.tx.send(VoiceCmd::FinishListening);
+        let _ = self.tx.send(VoiceCmd::FinishListening(Instant::now()));
     }
 
     pub fn stop_listening(&self) {
@@ -366,7 +367,7 @@ fn run_with_config(
 
     loop {
         let monitoring = cfg.enabled && (engine.is_some() || unloaded_for_idle)
-            && (cfg.wake_on_hey_dive || speech_guard.is_speaking());
+            && (cfg.wake_on_name || speech_guard.is_speaking());
         if listening_flag.load(Ordering::SeqCst) || monitoring {
             // If the STT model was unloaded during idle standby, reload it seamlessly on demand!
             if engine.is_none() && unloaded_for_idle && cfg.enabled {
@@ -466,7 +467,7 @@ fn run_with_config(
                     &confirm_transcript,
                     &cmd_rx,
                     &mut selected_device,
-                    cfg.wake_on_hey_dive,
+                    cfg.wake_on_name,
                     pcm_rx,
                     cfg.contextual_correction,
                     corrector,
@@ -574,7 +575,7 @@ fn run_with_config(
             Ok(VoiceCmd::SetDevice(dev)) => {
                 selected_device = dev;
             }
-            Ok(VoiceCmd::StopListening | VoiceCmd::FinishListening) => {
+            Ok(VoiceCmd::StopListening | VoiceCmd::FinishListening(_)) => {
                 #[cfg(target_os = "linux")]
                 { *user_activated = false; }
                 idle_since = Instant::now();
@@ -736,6 +737,14 @@ fn start_plain_mic(device: &cpal::Device, dev_name: &str, raw: bool) -> Result<(
     Ok((OpenMic::Shared { _stream: stream }, pcm_rx))
 }
 
+/// The waiting microphone sound without what was recorded since `let_go`.
+fn said_until(let_go: Instant, waiting: impl Iterator<Item = Vec<f32>>) -> Vec<f32> {
+    let mut sound: Vec<f32> = waiting.flatten().collect();
+    let after = (let_go.elapsed().as_secs_f64() * 16_000.) as usize;
+    sound.truncate(sound.len().saturating_sub(after));
+    sound
+}
+
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
@@ -786,6 +795,7 @@ fn run_continuous_listening(
 
     let mut standby = !listening_flag.load(Ordering::SeqCst);
     let mut playback = false;
+    let mut own_voice = OwnVoice::default();
     loop {
         let mut finish = false;
         let mut switch_now = false;
@@ -798,10 +808,12 @@ fn run_continuous_listening(
                     exit_reason = ListenExit::Shutdown;
                     listening_flag.store(false, Ordering::SeqCst);
                 }
-                VoiceCmd::FinishListening => {
+                VoiceCmd::FinishListening(let_go) => {
                     listening_flag.store(false, Ordering::SeqCst);
                     ui.write().listening = false;
-                    finish = stream_active;
+                    // The last words may have come in while the text of the first ones was made.
+                    acc.extend(said_until(let_go, pcm_rx.try_iter()));
+                    finish = stream_active || acc.len() >= 512;
                     break;
                 }
                 VoiceCmd::StopListening => {
@@ -838,7 +850,7 @@ fn run_continuous_listening(
             }
         }
 
-        // Pad the partial frame without taking any more microphone input.
+        // Pad the last frame without taking any more microphone input.
         let chunk = if finish {
             vec![0.0; 512usize.saturating_sub(acc.len())]
         } else {
@@ -863,7 +875,12 @@ fn run_continuous_listening(
         while acc.len() >= 512 {
             let frame: Vec<f32> = acc.drain(..512).collect();
             session_samples_16k = session_samples_16k.saturating_add(512);
-            let (voiced, rms, _prob, ended) = vad.process(&frame);
+            let (mut voiced, rms, _prob, ended) = vad.process(&frame);
+            if speech_guard.is_speaking() {
+                voiced &= own_voice.is_topped(rms);
+            } else {
+                own_voice.forget();
+            }
             let now_ms = session_clock.elapsed().as_millis() as u64;
             if voiced {
                 last_voiced_ms = Some(now_ms);
@@ -882,6 +899,11 @@ fn run_continuous_listening(
             if !stream_active {
                 if voiced {
                     playback = speech_guard.suppress_commands();
+                    stt.expect(match (playback, standby) {
+                        (true, _) => Expected::Silence,
+                        (false, true) => Expected::Name,
+                        (false, false) => Expected::Request,
+                    });
                     stt.begin_stream()?;
                     stream_active = true;
                     utterance = crate::steerer::next_session();
@@ -901,7 +923,7 @@ fn run_continuous_listening(
 
                     // Replay ONLY unconsumed ring frames (up to 14 frames / ~448ms) so opening
                     // interruption syllables ("no, Ahmed") are never clipped or double-fed!
-                    let lead = ring.take_unconsumed_pcm(14);
+                    let lead = ring.take_unconsumed_pcm(if playback { 8 } else { 14 });
                     if !lead.is_empty() {
                         if utterance_pcm.len() < 48_000 {
                             utterance_pcm.extend_from_slice(&lead);
@@ -937,7 +959,12 @@ fn run_continuous_listening(
             // Feed clean un-distorted 16kHz PCM directly to local STT (Moonshine's CMVN frontend
             // and Nemotron's log-mel frontend handle low-RMS mics cleanly without pumping AGC).
             playback |= speech_guard.suppress_commands();
-            if let Ok(text) = stt.feed_voiced(&frame, voiced) {
+            // In standby, two seconds of talk that don't start with the name are not for KuHu. The rest
+            // isn't worth the work.
+            let not_called = standby && !playback && speech_frames > 63 && !last_partial.is_empty()
+                && !kuhu_core::name::may_call(&last_partial);
+            let heard = if not_called { None } else { stt.feed_voiced(&frame, voiced).ok() };
+            if let Some(text) = heard {
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
                 let trimmed = text.trim();
@@ -945,7 +972,10 @@ fn run_continuous_listening(
                     // No partial transcript, steering, confirmations or cancel in standby.
                     if !trimmed.is_empty() && trimmed != last_partial {
                         last_partial = trimmed.to_owned();
-                        if playback && matches!(local_control(trimmed), Some(MonitorAction::Silence)) {
+                        // The first guess at a Thai word is often wrong, and the pause after it is short.
+                        if playback && !kuhu_core::thai::has_thai(trimmed)
+                            && matches!(local_control(trimmed), Some(MonitorAction::Silence))
+                        {
                             speech_guard.cancel_on_barge_in();
                         }
                     }
@@ -1118,12 +1148,14 @@ fn run_continuous_listening(
             #[cfg(not(target_os = "linux"))]
             let navigation_done = false;
             // After "...หน่อย" or "...ยังไง" nothing follows, so the rest of the pause would only be a delay.
+            // Neither does it after the name alone, and the request may come right after it.
             let sentence_done = quiet_frames >= 13 && stt.decoded_through_pause()
-                && kuhu_core::thai::is_finished(&last_partial);
-            let vad_done = ended || quiet_frames >= silence_limit || navigation_done || sentence_done;
+                && if standby { kuhu_core::name::called(&last_partial) == Some("") } else { kuhu_core::thai::is_finished(&last_partial) };
+            let short = playback && quiet_frames >= 13;
+            let vad_done = ended || quiet_frames >= silence_limit || navigation_done || sentence_done || short;
             let max_len = speech_frames >= 900;
             if (finish && acc.len() < 512) || vad_done || max_len {
-                let final_text = stt.finalize().unwrap_or_else(|_| last_partial.clone());
+                let final_text = if not_called { String::new() } else { stt.finalize().unwrap_or_else(|_| last_partial.clone()) };
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()
                 } else {
@@ -1139,7 +1171,9 @@ fn run_continuous_listening(
                         && !confirm_intercept.load(Ordering::SeqCst)
                         && !listening_flag.load(Ordering::SeqCst)
                         && speech_epoch == hub.cancel_epoch();
-                    let action = if monitored && crate::speech_out::sounds_like_shush(&chosen_raw, &utterance_pcm) {
+                    let action = if monitored && (speech_guard.is_told_to_stop(&chosen_raw)
+                        || crate::speech_out::sounds_like_shush(&chosen_raw, &utterance_pcm))
+                    {
                         MonitorAction::Silence
                     } else {
                         monitor_action(&chosen_raw, may_wake, || {
@@ -1540,8 +1574,8 @@ fn monitor_action(text: &str, may_wake: bool, verified: impl FnOnce() -> bool) -
     match local_control(text) {
         Some(MonitorAction::Silence) => MonitorAction::Silence,
         Some(MonitorAction::Hide) => if verified() { MonitorAction::Hide } else { MonitorAction::Ignore },
-        None if may_wake => crate::steerer::hey_dive(text)
-            .filter(|_| verified()).map_or(MonitorAction::Ignore, MonitorAction::Wake),
+        None if may_wake => kuhu_core::name::called(text)
+            .filter(|_| verified()).map_or(MonitorAction::Ignore, |request| MonitorAction::Wake(request.to_owned())),
         _ => MonitorAction::Ignore,
     }
 }
@@ -1557,11 +1591,13 @@ fn standby_allows_only_scoped_controls() {
     for text in ["stop", "stop listening", "open the app", "quiet mode", "hide output and stop listening"] {
         assert_eq!(monitor_action(text, true, || true), Ignore, "{text}");
     }
-    let request = "Hey Dive, what does this mean?";
+    let request = "Hey KuHu, what does this mean?";
     assert_eq!(monitor_action(request, false, || true), Ignore, "playback cannot wake");
     assert_eq!(monitor_action(request, true, || false), Ignore, "speaker rejected");
-    assert_eq!(monitor_action("Hey Dive.", true, || true), Wake(String::new()));
+    assert_eq!(monitor_action("Hey KuHu.", true, || true), Wake(String::new()));
     assert_eq!(monitor_action(request, true, || true), Wake("what does this mean?".into()));
+    assert_eq!(monitor_action("เฮ้ คู่หู อันนี้คืออะไร", true, || true), Wake("อันนี้คืออะไร".into()));
+    assert_eq!(monitor_action("คู่หูของผมไปไหนแล้ว", true, || true), Ignore);
 }
 
 fn is_cancel_command(text: &str) -> bool {
@@ -1660,6 +1696,16 @@ fn romanian_stop_words_cancel_but_requests_that_contain_them_do_not() {
 fn same_transcript(a: &str, b: &str) -> bool {
     let normalized = |s: &str| s.trim().trim_end_matches(['.', '?', '!', ',']).to_lowercase();
     normalized(a) == normalized(b)
+}
+
+#[test]
+fn letting_the_key_go_keeps_what_was_said_before_and_nothing_later() {
+    let waiting = || (0..30).map(|i| vec![i as f32; 160]);
+    assert_eq!(said_until(Instant::now() + Duration::from_secs(1), waiting()).len(), 4_800);
+    let kept = said_until(Instant::now() - Duration::from_millis(100), waiting());
+    assert!((3_000..=3_200).contains(&kept.len()), "{}", kept.len());
+    assert!(kept.starts_with(&[0.; 160]) && kept.contains(&18.) && !kept.contains(&20.));
+    assert!(said_until(Instant::now() - Duration::from_secs(1), waiting()).is_empty());
 }
 
 #[test]
