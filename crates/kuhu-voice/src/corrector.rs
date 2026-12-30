@@ -9,6 +9,21 @@ pub struct CorrectionContext {
     pub custom_vocabulary: Vec<String>,
 }
 
+/// Names for the word list of the speech model.
+#[derive(Debug, Clone, Default)]
+pub struct LikelyNames {
+    pub names: Vec<String>,
+    /// The sentence sounds like it has one of them. Otherwise it may well be a plain Thai command.
+    pub mentioned: bool,
+}
+
+impl CorrectionContext {
+    fn names_on_screen(&self) -> Vec<String> {
+        let labels = self.custom_vocabulary.iter().chain([&self.active_window_title]).chain(&self.visible_labels);
+        kuhu_core::sounds::names(labels.map(String::as_str), 100)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorrectionOutcome {
     pub raw_transcript: String,
@@ -90,6 +105,25 @@ impl ContextSpeechCorrector {
 
     pub fn set_installed_apps(&self, apps: Vec<String>) {
         self.ctx.write().installed_apps = apps;
+    }
+
+    /// Names on the screen, of apps and of everyday things that a Thai sentence may contain, going by
+    /// how it sounds.
+    pub fn likely_names(&self, heard: &str) -> LikelyNames {
+        if !kuhu_core::thai::has_thai(heard) {
+            return LikelyNames::default();
+        }
+        let ctx = self.ctx.read();
+        let mut names = ctx.names_on_screen();
+        names.extend(ctx.installed_apps.iter().cloned());
+        let all = || names.iter().map(String::as_str).chain(kuhu_core::sounds::COMMON.iter().copied());
+        LikelyNames { mentioned: kuhu_core::sounds::mentions(heard, all()), names: kuhu_core::sounds::likely(heard, all(), 10) }
+    }
+
+    /// Whether it is worth listening once more with other names in the word list than `told`.
+    pub fn is_doubtful(&self, heard: &str, told: &[String]) -> bool {
+        let ctx = self.ctx.read();
+        kuhu_core::thai::has_thai(heard) && kuhu_core::sounds::is_doubtful(heard, &ctx.names_on_screen(), &ctx.installed_apps, told)
     }
 
     pub fn correct(&self, raw: &str) -> CorrectionOutcome {
@@ -187,6 +221,15 @@ impl ContextSpeechCorrector {
         let candidates = build_context_vocabulary(&ctx_snapshot);
         if fuzzy_names && !candidates.is_empty() {
             working = apply_context_vocab(&working, &candidates, &mut applied);
+        }
+
+        // English names that the Thai model wrote down by ear, such as "คอร์สโค้ด" for "Claude Code".
+        if kuhu_core::thai::has_thai(&working) {
+            let (filled, changes) = kuhu_core::sounds::fill_in(&working, &ctx_snapshot.names_on_screen(), &ctx_snapshot.installed_apps);
+            if !changes.is_empty() {
+                working = filled;
+                applied.extend(changes);
+            }
         }
 
         // 3. Surgical unquoted ASR phonetic repairs in diagram/label tails (never inside quotes!)
@@ -568,6 +611,21 @@ mod tests {
         for text in ["พิมพ์ว่า you tube", "ช่วยตอบว่า git hub พร้อมแล้ว", "รหัสผ่านของฉันคือ git hub"] {
             assert_eq!(c.correct_with(text, false).corrected, text);
         }
+    }
+
+    #[test]
+    fn thai_speech_gets_the_names_on_the_screen() {
+        let c = ContextSpeechCorrector::new();
+        c.set_visible_labels("Garden Notes — Claude", vec!["Claude Code".into(), "MaliStudio".into()]);
+        let out = c.correct_with("เปิดคอร์สโค้ดให้หน่อย", false);
+        assert_eq!(out.corrected, "เปิด Claude Code ให้หน่อย");
+        assert_eq!(out.raw_transcript, "เปิดคอร์สโค้ดให้หน่อย");
+        for text in ["พิมพ์ว่าคอร์สโค้ดเปิดแล้ว", "รหัสผ่านคือคอร์สโค้ด", "เปิด \"คอร์สโค้ด\" หน่อย"] {
+            assert_eq!(c.correct_with(text, false).corrected, text);
+        }
+        assert!(c.likely_names("เปิดคอร์สโค้ด").names.iter().any(|name| name == "Claude Code"));
+        assert!(c.likely_names("เปิดคอร์สโค้ด").mentioned && !c.likely_names("เปิดเครื่องคิดเลข").mentioned);
+        assert!(c.likely_names("open the course code").names.is_empty(), "the list is for the Thai model");
     }
 
     #[test]

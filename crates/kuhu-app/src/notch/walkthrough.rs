@@ -263,7 +263,11 @@ fn record_walkthrough() -> Result<()> {
                 layer(&mut frame, *x, *y, pm, opacity);
             }
         }
-        if let Some((x, y, pm, alpha)) = pointer.frame(now) {
+        let arrow = pointer.frame(now);
+        for (x, y, pm, alpha) in pointer.trail(now).into_iter().chain(pointer.clicks(now)) {
+            layer(&mut frame, x, y, &pm, alpha);
+        }
+        if let Some((x, y, pm, alpha)) = arrow {
             if i == 320 {
                 // Keep an uncomposited frame for checking the edge on light and dark screens.
                 pm.save_png(dir.join("pointer.png"))?;

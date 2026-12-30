@@ -10,6 +10,7 @@ pub mod arabic;
 pub mod french;
 pub mod romanian;
 pub mod russian;
+pub mod sounds;
 pub mod steer;
 pub mod thai;
 pub mod trace;

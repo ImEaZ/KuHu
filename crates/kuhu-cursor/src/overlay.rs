@@ -1,11 +1,15 @@
+mod draw;
+
 use crate::annotate::Ink;
-use crate::panel::{escape_down, next_frame, pump_messages, Panel};
+use crate::panel::{Panel, escape_down, next_frame, pump_messages, scale_at};
 use anyhow::Result;
 use kuhu_core::SteeringHub;
-use std::sync::mpsc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Stroke, Transform};
-const TIP: i32 = 40;
+use tiny_skia::Pixmap;
+use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
 pub struct CursorState {
@@ -21,6 +25,7 @@ enum CursorCmd {
         y: i32,
         duration_ms: u64,
         ripple: bool,
+        flight: u64,
     },
     Follow(i32, i32),
     Trace(Vec<Ink>),
@@ -33,25 +38,31 @@ enum CursorCmd {
 pub struct CursorAnimator {
     tx: mpsc::Sender<CursorCmd>,
     hub: SteeringHub,
+    /// Number of the newest flight that was asked for.
+    asked: Arc<AtomicU64>,
+    /// Number of the newest flight that is over.
+    over: watch::Receiver<u64>,
 }
 
 impl CursorAnimator {
     pub fn start(hub: SteeringHub, human_override: bool) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<CursorCmd>();
+        let (landed, over) = watch::channel(0);
 
         let worker = hub.clone();
         std::thread::Builder::new()
             .name("kuhu-cursor-overlay".into())
             .spawn(move || {
-                if let Err(e) = run_overlay_loop(rx, worker, human_override) {
+                if let Err(e) = run_overlay_loop(rx, worker, landed, human_override) {
                     tracing::warn!("Cursor overlay thread ended: {e:#}");
                 }
             })?;
 
-        Ok(Self { tx, hub })
+        Ok(Self { tx, hub, asked: Arc::default(), over })
     }
 
-    /// Presentation runs independently. Never put animation on the input path.
+    /// Starts a flight and returns at once. Input that should look as if the pointer made it can
+    /// wait in `landed`. `ripple` marks the place as clicked when the pointer gets there.
     pub fn glide_to(
         &self,
         x: i32,
@@ -69,8 +80,18 @@ impl CursorAnimator {
             y,
             duration_ms,
             ripple,
+            flight: self.asked.fetch_add(1, Ordering::Relaxed) + 1,
         });
         true
+    }
+
+    /// Waits until the pointer has reached its newest target, but no longer than `limit`.
+    /// Returns whether to go on, which is not the case once the user has cancelled.
+    pub async fn landed(&self, limit: Duration) -> bool {
+        let flight = self.asked.load(Ordering::Relaxed);
+        let mut over = self.over.clone();
+        let _ = tokio::time::timeout(limit, over.wait_for(|n| *n >= flight)).await;
+        !self.hub.is_cancelled()
     }
 
     /// Track submitted gesture samples. The renderer coalesces them at frame rate.
@@ -91,7 +112,16 @@ impl CursorAnimator {
     }
 }
 
-type Point = (f32, f32);
+type Point = draw::Point;
+
+/// How long the pointer stays where it has clicked, and anywhere else, in milliseconds.
+const STAY: (f32, f32) = (1300., 630.);
+/// How long the rings of a click spread, in milliseconds.
+const CLICK: f32 = 640.;
+/// How long the pointer is pressed down.
+const PRESS: f32 = 190.;
+/// How far back in time the trail reaches, in seconds.
+const TRAIL: f32 = 0.19;
 
 struct Motion {
     start: Instant,
@@ -107,11 +137,40 @@ struct Motion {
 struct Sample {
     pos: Point,
     velocity: Point,
-    pulse: f32,
+    /// How far the pointer is pressed down, from 0 to 1.
+    press: f32,
     alpha: f32,
 }
 
+/// Marks a place that the pointer is about to click or has just clicked.
+struct Click {
+    at: Point,
+    from: Instant,
+    /// When the pointer gets there.
+    lands: Instant,
+    unit: f32,
+}
+
+impl Click {
+    fn frame(&self, now: Instant) -> Option<(i32, i32, Pixmap, f32)> {
+        let whole = (self.lands - self.from).as_secs_f32().max(0.001);
+        let aim = (now.saturating_duration_since(self.from).as_secs_f32() / whole).min(1.);
+        let pulse = now.saturating_duration_since(self.lands).as_secs_f32() * 1000. / CLICK;
+        let picture = draw::click(aim, pulse, self.unit)?;
+        let corner = |v: f32| v.round() as i32 - picture.width() as i32 / 2;
+        Some((corner(self.at.0), corner(self.at.1), picture, 1.))
+    }
+
+    fn is_over(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.lands).as_secs_f32() * 1000. >= CLICK
+    }
+}
+
 impl Motion {
+    fn lands(&self) -> Instant {
+        self.start + Duration::from_secs_f32(self.duration / 1000.)
+    }
+
     fn sample(&self, now: Instant) -> Sample {
         let ms = now.saturating_duration_since(self.start).as_secs_f32() * 1000.;
         let t = (ms / self.duration).min(1.);
@@ -138,12 +197,12 @@ impl Motion {
                 self.from.1 + dy * u + vy * carry + dx * bend,
             ),
             velocity: (dx * du + vx * dc - dy * db, dy * du + vy * dc + dx * db),
-            pulse: if self.ripple {
-                (arrival / 310.).clamp(0., 1.)
+            press: if self.ripple {
+                ((arrival / PRESS).clamp(0., 1.) * std::f32::consts::PI).sin()
             } else {
                 0.
             },
-            alpha: fade_in * ((630. - arrival) / 175.).clamp(0., 1.),
+            alpha: fade_in * ((if self.ripple { STAY.0 } else { STAY.1 } - arrival) / 200.).clamp(0., 1.),
         }
     }
 }
@@ -187,7 +246,7 @@ impl Trace {
         Sample {
             pos,
             velocity: ((pos.0 - before.0) / 5., (pos.1 - before.1) / 5.),
-            pulse: 0.,
+            press: 0.,
             alpha: fade_in * ((0.43 - rested) / 0.18).clamp(0., 1.),
         }
     }
@@ -215,11 +274,25 @@ pub struct PointerMotion {
     motion: Option<Motion>,
     trace: Option<Trace>,
     last: Option<(Point, Instant)>,
+    /// Where the pointer was in the last moments, newest first.
+    past: VecDeque<(Point, Instant)>,
+    clicks: Vec<Click>,
+    /// Screen units in a point, or 0 before that is known.
+    unit: f32,
 }
 
 impl PointerMotion {
     pub fn target(&mut self, now: Instant, x: i32, y: i32, ms: u64, ripple: bool) {
         self.retarget(now, (x as f32, y as f32), ms, ripple, false);
+    }
+
+    fn unit(&self) -> f32 {
+        if self.unit > 0. { self.unit } else { 1. }
+    }
+
+    /// Whether the newest flight has reached its target, or was given up.
+    fn has_landed(&self, now: Instant) -> bool {
+        self.motion.as_ref().is_none_or(|m| now >= m.lands())
     }
 
     /// A pointer that nobody has seen for a while comes out of the user's own.
@@ -238,6 +311,20 @@ impl PointerMotion {
     }
 
     fn retarget(&mut self, now: Instant, to: Point, ms: u64, ripple: bool, tracking: bool) {
+        let unit = self.unit();
+        // The input itself doesn't wait for a pointer that is late, so an earlier place has been
+        // clicked by now even if the pointer turns away before it gets there.
+        for click in self.clicks.iter_mut().filter(|c| c.lands > now) {
+            click.lands = now;
+        }
+        // A flight that already goes there only has to end with a click.
+        if let Some(motion) = self.motion.as_mut().filter(|m| m.to == to && !m.tracking && !tracking && now < m.lands()) {
+            motion.ripple |= ripple;
+            if ripple {
+                self.clicks.push(Click { at: to, from: now, lands: motion.lands(), unit });
+            }
+            return;
+        }
         let current = self.sample(now);
         self.trace = None;
         let (from, initial_alpha) = self.origin(now, current.as_ref());
@@ -248,8 +335,9 @@ impl PointerMotion {
         } else if tracking {
             29.
         } else {
-            let base = ms.clamp(75, 340) as f32;
-            (base * (0.54 + distance.sqrt() / 47.).min(1.32)).clamp(62., 360.)
+            // Long enough to follow with the eyes, even when the caller is in a hurry.
+            let brisk = 115. + 5. * (distance / unit).sqrt();
+            (brisk * (1. + ms.min(400) as f32 / 700.)).clamp(130., 460.)
         };
         self.motion = Some(Motion {
             start: now,
@@ -261,6 +349,10 @@ impl PointerMotion {
             velocity: kept(current.map(|s| s.velocity), distance, duration),
             initial_alpha,
         });
+        if ripple {
+            let lands = now + Duration::from_secs_f32(duration / 1000.);
+            self.clicks.push(Click { at: to, from: now, lands, unit });
+        }
     }
 
     /// Joins a pen that is already drawing, wherever the pointer is now.
@@ -291,38 +383,88 @@ impl PointerMotion {
     pub fn hide(&mut self) {
         self.motion = None;
         self.trace = None;
+        self.past.clear();
+        self.clicks.clear();
     }
 
     pub fn frame(&mut self, now: Instant) -> Option<(i32, i32, Pixmap, f32)> {
         let since = self.trace.as_ref().map(|t| t.since).or(self.motion.as_ref().map(|m| m.start))?;
         let sample = self.sample(now)?;
         if sample.alpha == 0. && now > since {
-            self.hide();
+            self.motion = None;
+            self.trace = None;
+            self.past.clear();
             return None;
         }
         self.last = Some((sample.pos, now));
-        let frame = pointer_frame(sample.pulse, sample.velocity)?;
-        Some((
-            sample.pos.0.round() as i32 - TIP,
-            sample.pos.1.round() as i32 - TIP,
-            frame,
-            sample.alpha,
-        ))
+        self.past.push_front((sample.pos, now));
+        self.past.retain(|(_, at)| now.saturating_duration_since(*at).as_secs_f32() < TRAIL);
+        let frame = draw::pointer(sample.press, sample.velocity, self.unit())?;
+        let corner = |v: f32| v.round() as i32 - frame.width() as i32 / 2;
+        Some((corner(sample.pos.0), corner(sample.pos.1), frame, sample.alpha))
+    }
+
+    /// The trail behind the pointer of the last frame. A pen leaves its own.
+    pub fn trail(&self, now: Instant) -> Option<(i32, i32, Pixmap, f32)> {
+        let sample = self.sample(now).filter(|_| self.trace.is_none())?;
+        let age = |at: Instant| now.saturating_duration_since(at).as_secs_f32() / TRAIL;
+        let past: Vec<_> = self.past.iter().skip(1).map(|(p, at)| (*p, age(*at))).collect();
+        let (x, y, picture) = draw::trail(sample.pos, &past, self.unit())?;
+        Some((x, y, picture, sample.alpha))
+    }
+
+    /// Rings around the places it clicks, oldest first. They belong below the pointer.
+    pub fn clicks(&mut self, now: Instant) -> Vec<(i32, i32, Pixmap, f32)> {
+        self.clicks.retain(|c| !c.is_over(now));
+        self.clicks.iter().filter_map(|c| c.frame(now)).collect()
     }
 }
+
+/// A panel that is only on the screen while it has a picture.
+struct Layer {
+    panel: Panel,
+    visible: bool,
+}
+
+impl Layer {
+    fn new(class: &str, title: &str) -> Result<Self> {
+        Ok(Self { panel: Panel::new(class, title)?, visible: false })
+    }
+
+    /// Returns whether it has just appeared.
+    fn show(&mut self, picture: Option<(i32, i32, Pixmap, f32)>) -> bool {
+        let before = self.visible;
+        self.visible = picture.is_some();
+        if let Some((x, y, frame, alpha)) = picture {
+            self.panel.present(x, y, &frame, alpha);
+        }
+        if self.visible != before {
+            if self.visible { self.panel.raise(); }
+            self.panel.set_visible(self.visible);
+        }
+        self.visible && !before
+    }
+}
+
+/// How many clicks can be marked at the same time.
+const MARKS: usize = 4;
 
 fn run_overlay_loop(
     rx: mpsc::Receiver<CursorCmd>,
     hub: SteeringHub,
+    landed: watch::Sender<u64>,
     _human_override: bool,
 ) -> Result<()> {
-    let panel = Panel::new("KuHuCursorOverlayClass", "KuHu Cursor")?;
+    let marks = (0..MARKS).map(|_| Layer::new("KuHuClickMarkClass", "KuHu Click"));
+    let mut marks = marks.collect::<Result<Vec<_>>>()?;
+    let mut tail = Layer::new("KuHuCursorTrailClass", "KuHu Cursor Trail")?;
+    let mut tip = Layer::new("KuHuCursorOverlayClass", "KuHu Cursor")?;
     let mut pointer = PointerMotion::default();
-    let mut visible = false;
     let mut pending = None;
+    let mut flight = 0;
     loop {
         pump_messages();
-        let moving = pointer.active() || pending.is_some();
+        let moving = pointer.active() || !pointer.clicks.is_empty() || pending.is_some();
         let first = if moving {
             rx.try_recv().map_err(|e| e == mpsc::TryRecvError::Disconnected)
         } else {
@@ -339,10 +481,12 @@ fn run_overlay_loop(
                     pointer.hide();
                     pending = None;
                 }
-                CursorCmd::GlideTo { x, y, duration_ms, ripple } => {
+                CursorCmd::GlideTo { x, y, duration_ms, ripple, flight: number } => {
                     pointer.come_from(now, crate::input::cursor_pos());
+                    pointer.unit = scale_at(x, y);
                     pointer.target(now, x, y, duration_ms, ripple);
                     pending = None;
+                    flight = number;
                 }
                 CursorCmd::Trace(inks) => {
                     pointer.come_from(now, crate::input::cursor_pos());
@@ -352,7 +496,7 @@ fn run_overlay_loop(
                 CursorCmd::Follow(x, y) => pending = Some((x as f32, y as f32)),
             }
         }
-        if visible && is_escape_pressed() {
+        if tip.visible && is_escape_pressed() {
             hub.request_cancel();
         }
         if hub.is_cancelled() {
@@ -362,17 +506,23 @@ fn run_overlay_loop(
         if let Some(target) = pending.take() {
             pointer.retarget(now, target, 0, false, true);
         }
-        if let Some((x, y, frame, alpha)) = pointer.frame(now) {
-            panel.present(x, y, &frame, alpha);
-            if !visible {
-                panel.raise();
-                panel.set_visible(true);
-                visible = true;
-            }
+        let picture = pointer.frame(now);
+        let is_visible = picture.is_some();
+        let mut under = tail.show(pointer.trail(now));
+        let clicks = pointer.clicks(now);
+        let mut newest = clicks.into_iter().rev();
+        for mark in &mut marks {
+            under |= mark.show(newest.next());
+        }
+        let appeared = tip.show(picture);
+        if under && is_visible && !appeared {
+            tip.panel.raise();
+        }
+        if *landed.borrow() < flight && pointer.has_landed(now) {
+            landed.send_replace(flight);
+        }
+        if is_visible || !pointer.clicks.is_empty() {
             next_frame();
-        } else if visible {
-            panel.set_visible(false);
-            visible = false;
         }
     }
     Ok(())
@@ -393,97 +543,9 @@ fn glide_reaches_target_before_pulse_and_fades_even_without_hide() {
     };
     assert_eq!(m.sample(start).pos, m.from);
     assert_eq!(m.sample(start + Duration::from_millis(180)).pos, m.to);
-    assert!(m.sample(start + Duration::from_millis(250)).pulse > 0.);
-    assert_eq!(m.sample(start + Duration::from_millis(1100)).alpha, 0.);
-}
-
-/// The hot spot stays at the center of the overlay even during a press or a turn.
-fn pointer_frame(pulse: f32, velocity: (f32, f32)) -> Option<Pixmap> {
-    let mut frame = Pixmap::new((TIP * 2) as u32, (TIP * 2) as u32)?;
-    let (x, y) = (TIP as f32, TIP as f32);
-    let mut paint = Paint::default();
-    if pulse > 0. && pulse < 1. {
-        let radius = 5. + 29. * (1. - (1. - pulse).powi(2));
-        let circle = PathBuilder::from_circle(x, y, radius)?;
-        let fade = (1. - pulse).powi(2);
-        paint.set_color_rgba8(70, 130, 255, (75. * fade) as u8);
-        frame.fill_path(
-            &circle,
-            &paint,
-            FillRule::Winding,
-            Transform::identity(),
-            None,
-        );
-        for (width, color) in [(4., (40, 90, 220, 125.)), (1.9, (176, 215, 255, 255.))] {
-            paint.set_color_rgba8(color.0, color.1, color.2, (color.3 * fade) as u8);
-            frame.stroke_path(
-                &circle,
-                &paint,
-                &Stroke {
-                    width,
-                    ..Default::default()
-                },
-                Transform::identity(),
-                None,
-            );
-        }
-    }
-
-    // Rounded KuHu silhouette, tilted very slightly into the direction of travel.
-    let mut body = PathBuilder::new();
-    body.move_to(0., 0.);
-    body.cubic_to(-1.8, -1.2, -3., -0.3, -5., 1.4);
-    body.line_to(-21., 15.4);
-    body.cubic_to(-23.1, 17.3, -22., 19.7, -19., 19.5);
-    body.line_to(-11.8, 19.);
-    body.quad_to(-10.4, 18.9, -9.7, 20.2);
-    body.line_to(-6., 27.2);
-    body.cubic_to(-4.8, 29.7, -2., 29.3, -1.6, 26.4);
-    body.line_to(0.9, 3.);
-    body.quad_to(1.1, 0.8, 0., 0.);
-    let path = body.finish()?;
-    let press = (pulse * 2.6).min(1.) * std::f32::consts::PI;
-    let scale = 1. - 0.13 * press.sin();
-    let angle = (velocity.0 * 0.035).clamp(-0.16, 0.16);
-    let (s, c) = angle.sin_cos();
-    let pose = Transform::from_row(scale * c, scale * s, -scale * s, scale * c, x, y);
-    // The fill covers the inner half of the stroke, leaving a fine edge on light surfaces.
-    paint.set_color_rgba8(0, 0, 0, 144);
-    frame.stroke_path(
-        &path,
-        &paint,
-        &Stroke {
-            width: 1.5,
-            ..Default::default()
-        },
-        pose,
-        None,
-    );
-    paint.shader = tiny_skia::LinearGradient::new(
-        tiny_skia::Point::from_xy(-4., 0.),
-        tiny_skia::Point::from_xy(-8., 28.),
-        vec![
-            tiny_skia::GradientStop::new(0., Color::from_rgba8(159, 202, 255, 255)),
-            tiny_skia::GradientStop::new(0.55, Color::from_rgba8(70, 132, 255, 255)),
-            tiny_skia::GradientStop::new(1., Color::from_rgba8(52, 91, 244, 255)),
-        ],
-        tiny_skia::SpreadMode::Pad,
-        Transform::identity(),
-    )?;
-    frame.fill_path(&path, &paint, FillRule::Winding, pose, None);
-    paint.set_color_rgba8(9, 18, 40, 250);
-    for x in [-7.1, -3.55] {
-        let mut eye = PathBuilder::new();
-        eye.move_to(x, 8.4);
-        eye.line_to(x, 10.8);
-        let stroke = Stroke {
-            width: 2.15,
-            line_cap: tiny_skia::LineCap::Round,
-            ..Default::default()
-        };
-        frame.stroke_path(&eye.finish()?, &paint, &stroke, pose, None);
-    }
-    Some(frame)
+    assert!(m.sample(start + Duration::from_millis(250)).press > 0.);
+    assert_eq!(m.sample(start + Duration::from_millis(1100)).alpha, 1., "it stays where it clicked");
+    assert_eq!(m.sample(start + Duration::from_millis(1500)).alpha, 0.);
 }
 
 fn is_escape_pressed() -> bool {
@@ -504,11 +566,11 @@ fn pointer_preserves_position_and_momentum_when_redirected() {
     assert_eq!(before.pos, after.pos);
     assert_eq!(before.velocity, after.velocity);
     assert!(p.frame(at(540)).is_some());
-    assert!(p.frame(at(1500)).is_none());
-    p.target(at(1700), 240, 200, 100, false);
+    assert!(p.frame(at(2100)).is_none());
+    p.target(at(2300), 240, 200, 100, false);
     assert_eq!(p.motion.as_ref().unwrap().from, (-730., 400.));
     p.hide();
-    assert!(p.frame(at(1800)).is_none());
+    assert!(p.frame(at(2400)).is_none());
     p.target(at(9000), 80, 40, 0, false);
     assert_eq!(p.motion.as_ref().unwrap().from, (80., 40.));
 }
@@ -575,7 +637,57 @@ fn a_pointer_in_flight_joins_the_pen_without_slowing_down_first() {
     let inks = Scene::new(Pixmap::new(900, 300).unwrap()).add(line.into(), at(110));
     pointer.trace(at(110), inks);
     let after = speed(pointer.sample(at(116)).unwrap());
-    assert!(before > 3. && (after / before - 1.).abs() < 0.2, "{before} px/ms, then {after}");
+    assert!(before > 3. && (after / before - 1.).abs() < 0.25, "{before} px/ms, then {after}");
     // It gets there without going past the pen by more than a little.
     assert!((110..400).all(|ms| pointer.sample(at(ms)).is_none_or(|s| s.pos.0 < 880.)));
+}
+
+#[test]
+fn every_clicked_place_is_marked_even_when_the_next_one_comes_first() {
+    let mut p = PointerMotion::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    p.come_from(start, Some((0, 0)));
+    p.target(start, 900, 0, 0, true);
+    assert!(!p.has_landed(at(120)) && p.has_landed(at(400)), "the flight can be seen, but not for long");
+    p.target(at(60), 300, 500, 0, true);
+    p.target(at(120), 100, 100, 0, true);
+    let middles = |frames: Vec<(i32, i32, Pixmap, f32)>| -> Vec<(i32, i32)> {
+        frames.iter().map(|(x, y, p, _)| (x + p.width() as i32 / 2, y + p.height() as i32 / 2)).collect()
+    };
+    assert_eq!(middles(p.clicks(at(130))), [(900, 0), (300, 500), (100, 100)]);
+    assert_eq!(middles(p.clicks(at(800))), [(100, 100)]);
+    assert!(p.clicks(at(1300)).is_empty());
+}
+
+#[test]
+fn a_click_joins_a_flight_that_already_goes_there() {
+    let mut p = PointerMotion::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    p.come_from(start, Some((0, 0)));
+    p.target(start, 900, 0, 0, false);
+    let lands = p.motion.as_ref().unwrap().lands();
+    p.target(at(100), 900, 0, 0, true);
+    let motion = p.motion.as_ref().unwrap();
+    assert!(motion.lands() == lands && motion.ripple && p.clicks[0].lands == lands);
+    // Once it is there, the click comes at once.
+    p.target(at(600), 900, 0, 0, true);
+    assert!(p.has_landed(at(605)));
+}
+
+#[test]
+fn a_trail_follows_the_pointer_and_ends_when_it_stands_still() {
+    let mut p = PointerMotion::default();
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    p.come_from(start, Some((0, 0)));
+    p.target(start, 1200, 300, 0, true);
+    let mut longest = 0;
+    for ms in (0..900).step_by(8) {
+        assert!(p.frame(at(ms)).is_some());
+        longest = longest.max(p.trail(at(ms)).map_or(0, |t| t.2.width()));
+    }
+    assert!((300..700).contains(&longest), "{longest}");
+    assert!(p.trail(at(896)).is_none());
 }

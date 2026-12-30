@@ -52,7 +52,7 @@ impl SessionPreparer {
     }
 
     /// Reads the window in front every now and then for about a second, until a request takes it over.
-    pub async fn look_ahead(&self, uia: &UiaEngine, is_taken: impl Fn() -> bool) {
+    pub async fn look_ahead(&self, uia: &UiaEngine, is_taken: impl Fn() -> bool, seen: impl Fn(&UiSnapshot)) {
         for _ in 0..4 {
             {
                 let _reading = self.reading.lock().await;
@@ -61,6 +61,7 @@ impl SessionPreparer {
                     return;
                 }
                 if let Ok(snap) = uia.snapshot_foreground(90).await {
+                    seen(&snap);
                     self.store_snapshot(snap);
                 }
             }
@@ -208,7 +209,7 @@ mod tests {
             times[0].push(started.elapsed().as_millis());
             let looks = tokio::spawn({
                 let (prep, uia, taken) = (prep.clone(), uia.clone(), taken.clone());
-                async move { prep.look_ahead(&uia, || taken.load(Ordering::SeqCst)).await }
+                async move { prep.look_ahead(&uia, || taken.load(Ordering::SeqCst), |_| ()).await }
             });
             // The last words are understood 200 to 770 ms after the pause was noticed.
             tokio::time::sleep(Duration::from_millis(200 + 30 * round)).await;

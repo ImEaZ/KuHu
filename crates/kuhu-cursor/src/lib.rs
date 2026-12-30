@@ -49,6 +49,7 @@ pub use screenshot::{
     capture_snippet_sized, RawBgraFrame, ScreenResolution, ScreenshotResult, ScreenshotScope,
     SnippetResult,
 };
+pub use typography::{set_text_size, text_zoom};
 pub use som::{
     apply_set_of_mark, candidates_to_number_annotations, format_som_legend, stamp_set_of_mark_jpeg,
     stamp_set_of_mark_on_pixmap, SomCandidate, MAX_SOM_BADGES,

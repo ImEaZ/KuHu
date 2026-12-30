@@ -163,7 +163,7 @@ pub(crate) fn caption_screen_at(x: i32, y: i32) -> Option<crate::caption::Screen
     let points = |pixels: i32| (pixels as f32 / scale) as i32;
     unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool().then(|| {
         let r = info.rcWork;
-        crate::caption::Screen { bounds: (points(r.left), points(r.top), points(r.right), points(r.bottom)), scale }
+        crate::caption::Screen { bounds: (points(r.left), points(r.top), points(r.right), points(r.bottom)), scale, zoom: 1. }
     })
 }
 

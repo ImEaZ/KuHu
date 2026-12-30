@@ -1298,6 +1298,7 @@ impl CompanionState {
                 .for_account(account)
                 .invalidate_readiness(&self.cfg_snapshot.provider);
             *deps.config.write() = self.cfg_snapshot.clone();
+            kuhu_cursor::set_text_size(self.cfg_snapshot.screen_text_percent);
             crate::notch::wake();
         }
         // Headless previews exercise real switches without a live profile.

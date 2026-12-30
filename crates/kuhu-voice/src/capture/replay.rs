@@ -32,11 +32,12 @@ fn audio(phrase: &str) -> Result<Vec<f32>> {
 
 /// Plays `pcm` into the mic loop, in standby or with the microphone on, while KuHu may read `reply` aloud.
 pub(super) fn replay(stt: &mut TranscribeEngine, vad: &mut VadEngine, pcm: &[f32], standby: bool, reply: Option<&str>) -> Result<Outcome> {
-    replay_with(stt, vad, pcm, standby, reply, &mpsc::channel().1)
+    replay_with(stt, vad, pcm, standby, reply, &mpsc::channel().1, &ContextSpeechCorrector::new())
 }
 
 fn replay_with(
     stt: &mut TranscribeEngine, vad: &mut VadEngine, pcm: &[f32], standby: bool, reply: Option<&str>, orders: &mpsc::Receiver<VoiceCmd>,
+    names: &ContextSpeechCorrector,
 ) -> Result<Outcome> {
     let (tx, rx) = mpsc::channel();
     for block in pcm.chunks(512) {
@@ -66,8 +67,8 @@ fn replay_with(
         &mut None,
         true,
         &rx,
-        false,
-        &ContextSpeechCorrector::new(),
+        true,
+        names,
         &SpeakerVerifier::new(false, 0.7, None),
         &feedback,
     )?;
@@ -157,10 +158,27 @@ fn letting_the_key_go_keeps_the_last_words() -> Result<()> {
     for phrase in ["อันนี้คืออะไร", "เปิดเครื่องคิดเลข"] {
         let (tx, orders) = mpsc::channel();
         tx.send(VoiceCmd::FinishListening(Instant::now() + Duration::from_secs(60)))?;
-        let got = replay_with(&mut stt, &mut vad, &audio(phrase)?, false, None, &orders)?;
+        let got = replay_with(&mut stt, &mut vad, &audio(phrase)?, false, None, &orders, &ContextSpeechCorrector::new())?;
         println!("{phrase:?}: {got:?}");
         assert_eq!(got.request.as_deref(), Some(phrase));
         assert!(!got.awake);
     }
+    Ok(())
+}
+
+/// The English names in a Thai sentence come out the way the screen spells them.
+#[test]
+#[ignore = "Requires the Typhoon speech model and a Thai Windows voice. No mic, speakers or network."]
+fn thai_sentences_get_the_names_on_the_screen() -> Result<()> {
+    let (mut stt, mut vad) = load()?;
+    let names = ContextSpeechCorrector::new();
+    names.set_visible_labels("Sunflower - MaliStudio", ["Claude Code", "Audacity", "Discord", "New session"].map(String::from).to_vec());
+    for (said, name) in [("ช่วยเปิดคล็อดโค้ดให้หน่อย", "Claude Code"), ("ไปที่มะลิสตูดิโอหน่อย", "MaliStudio"), ("ช่วยเปิดออดาซิตี้ให้หน่อย", "Audacity")] {
+        let got = replay_with(&mut stt, &mut vad, &audio(said)?, false, None, &mpsc::channel().1, &names)?;
+        println!("{said:?}: {got:?}");
+        assert!(got.request.is_some_and(|r| r.contains(name)), "{name}");
+    }
+    let plain = "เลื่อนลงไปข้างล่างหน่อย";
+    assert_eq!(replay_with(&mut stt, &mut vad, &audio(plain)?, false, None, &mpsc::channel().1, &names)?.request.as_deref(), Some(plain));
     Ok(())
 }

@@ -277,9 +277,9 @@ impl AgentHarness {
         }
     }
 
-    /// Keeps the window in front ready while the user's last words are being understood.
+    /// Keeps the window in front ready while the user speaks and their last words are being understood.
     pub async fn look_ahead(&self) {
-        self.preparer.look_ahead(&self.executor.uia, || self.live_status.read().running).await;
+        self.preparer.look_ahead(&self.executor.uia, || self.live_status.read().running, |snap| self.sync_names(snap)).await;
     }
 
     /// Probes internet reachability/RTT and updates (or clears) the live network status badge
@@ -2594,6 +2594,7 @@ impl AgentHarness {
             }
             if round == 1 {
                 turn_prompt.push_str(&format!("USER GOAL: {}\n", input.text));
+                turn_prompt.push_str(&crate::spoken::note(&input, last_snap.as_ref()));
             } else {
                 turn_prompt.push_str(&format!("GOAL: {}\n", input.text));
                 if !last_action_report.is_empty() {
@@ -5908,32 +5909,13 @@ impl AgentHarness {
             &snap.window.title,
             &snap.window.process_name,
         );
-        if let Some(ref sync) = self.context_sync {
-            let mut labels = Vec::with_capacity(48);
-            for w in snap.open_windows.iter().take(10) {
-                if !w.title.trim().is_empty() {
-                    labels.push(w.title.clone());
-                }
-                let proc_clean = w
-                    .process_name
-                    .strip_suffix(".exe")
-                    .or_else(|| w.process_name.strip_suffix(".EXE"))
-                    .unwrap_or(&w.process_name);
-                if !proc_clean.is_empty() {
-                    labels.push(proc_clean.to_string());
-                }
-            }
-            for t in snap.browser_tabs.iter().take(12) {
-                if !t.title.trim().is_empty() {
-                    labels.push(t.title.clone());
-                }
-            }
-            for n in snap.nodes.iter().take(24) {
-                if !n.name.trim().is_empty() {
-                    labels.push(n.name.clone());
-                }
-            }
-            sync(&snap.window.title, labels);
+        self.sync_names(snap);
+    }
+
+    /// Tells the speech recognition which names are on the screen.
+    fn sync_names(&self, snap: &UiSnapshot) {
+        if let Some(sync) = self.context_sync.as_ref().filter(|_| !kuhu_uia::is_self_window(&snap.window)) {
+            sync(&snap.window.title, crate::spoken::screen_labels(snap));
         }
     }
 

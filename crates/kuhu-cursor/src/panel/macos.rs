@@ -184,7 +184,7 @@ pub(crate) fn caption_screen_at(x: i32, y: i32) -> Option<crate::caption::Screen
         let points = CGDisplayMode::width(Some(&mode)).max(1);
         CGDisplayMode::pixel_width(Some(&mode)) as f32 / points as f32
     });
-    Some(crate::caption::Screen { bounds, scale: scale.max(1.) })
+    Some(crate::caption::Screen { bounds, scale: scale.max(1.), zoom: 1. })
 }
 
 /// Screen positions are in points already.

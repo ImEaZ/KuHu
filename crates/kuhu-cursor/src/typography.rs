@@ -4,6 +4,7 @@
 use fontdue::{Font, FontSettings};
 use std::borrow::Cow;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 use tiny_skia::Pixmap;
 
 pub const TRACKING: f32 = -0.06;
@@ -24,6 +25,17 @@ pub fn inter(semibold: bool) -> Option<&'static Font> {
     };
     slot.get_or_init(|| Font::from_bytes(bytes, FontSettings::default()).ok())
         .as_ref()
+}
+
+/// How large replies and labels on the screen are, in percent of the size they were designed at.
+static TEXT_SIZE: AtomicU32 = AtomicU32::new(100);
+
+pub fn set_text_size(percent: u32) {
+    TEXT_SIZE.store(percent.clamp(75, 300), Ordering::Relaxed);
+}
+
+pub fn text_zoom() -> f32 {
+    TEXT_SIZE.load(Ordering::Relaxed) as f32 / 100.
 }
 
 /// System fallback font for Korean / CJK scripts missing from Inter.

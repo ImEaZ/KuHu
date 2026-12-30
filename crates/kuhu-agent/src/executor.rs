@@ -405,6 +405,14 @@ impl ToolExecutor {
         } else {
             None
         };
+        // How long a click waits for the pointer that shows it. Steps in the middle of a batch wait less.
+        let show_ms = if !cfg.click_waits_for_cursor { 0 } else if observe_after { 260 } else { 130 };
+        let arrival = async || -> Result<()> {
+            if let Some(c) = cursor.filter(|_| show_ms > 0) {
+                anyhow::ensure!(c.landed(Duration::from_millis(show_ms)).await, "Cancelled by user");
+            }
+            Ok(())
+        };
         let cue = |target: Option<(i32, i32)>, label: &str, ripple: bool| -> Result<()> {
             if let Some(c) = cursor {
                 let Some((x, y)) = target else {
@@ -1061,7 +1069,7 @@ impl ToolExecutor {
                                 cfg.cursor_glide_ms.min(55)
                             };
                             let ok = animator.glide_to(cx, cy, glide_ms, &summary, true);
-                            if !ok {
+                            if !ok || arrival().await.is_err() {
                                 aborted_by_user = true;
                             }
                         }
@@ -1359,7 +1367,7 @@ impl ToolExecutor {
                 if !already_set && cfg.animate_cursor {
                     if let Some(animator) = cursor.filter(|_| !node.rect.is_empty()) {
                         let (cx, cy) = node.center();
-                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) {
+                        if !animator.glide_to(cx, cy, cfg.cursor_glide_ms, &summary, true) || arrival().await.is_err() {
                             aborted_by_user = true;
                         }
                     }
@@ -1393,6 +1401,7 @@ impl ToolExecutor {
                     .ok_or_else(|| anyhow!("select target not found"))?;
                 summary = format!("Selecting \"{}\"", short_label(&node.name, 20));
                 cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
+                arrival().await?;
                 match self.uia.select(&node.id).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -1415,6 +1424,7 @@ impl ToolExecutor {
                     .ok_or_else(|| anyhow!("expand target not found"))?;
                 summary = format!("{} \"{}\"", if expand { "Expanding" } else { "Collapsing" }, short_label(&node.name, 18));
                 cue((!node.rect.is_empty()).then(|| node.center()), &summary, true)?;
+                arrival().await?;
                 match self.uia.expand(&node.id, expand).await {
                     Ok(res) if res.used_pattern => output = res.message,
                     _ => {
@@ -2330,6 +2340,7 @@ impl ToolExecutor {
                 let _ = clear_screen_annotations();
                 summary = format!("Clicking #{} \"{}\"", num, short_label(&cand.name, 18));
                 cue(Some((cx, cy)), &summary, true)?;
+                arrival().await?;
                 let is_chromium = last_snap
                     .is_some_and(|s| is_chromium_or_browser(&s.window.process_name));
                 match self.uia.invoke(&cand.element_id).await {

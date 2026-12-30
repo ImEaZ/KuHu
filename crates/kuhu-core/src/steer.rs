@@ -553,7 +553,8 @@ impl SteeringHub {
         let _ = self.tx.send(event);
     }
 
-    /// Says that the user has stopped speaking for a moment, so what they said may be complete.
+    /// Says that the user has begun to speak, or has stopped for a moment so that what they said may be
+    /// complete. The window in front is worth reading at both times.
     /// It is not an event, because a running task would take that for something they said.
     pub fn note_speech_pause(&self) {
         self.speech_pause.notify_one();

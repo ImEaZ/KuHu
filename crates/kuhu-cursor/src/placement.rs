@@ -74,6 +74,8 @@ pub struct ScreenMap {
     /// Totals above and left of each sample, so any area costs four lookups.
     detail: Vec<i64>,
     luma: Vec<i64>,
+    /// What the notch takes from the top and the bottom, in the points of this map.
+    notch: (i32, i32),
 }
 
 impl ScreenMap {
@@ -101,7 +103,14 @@ impl ScreenMap {
                 luma[at] = luma[at - stride] + light;
             }
         }
-        Some(Self { cols, rows, detail, luma })
+        Some(Self { cols, rows, detail, luma, notch: notch_room() })
+    }
+
+    /// For a map whose points are larger than those of the display.
+    pub fn zoomed(mut self, zoom: f32) -> Self {
+        let less = |room: i32| (room as f32 / zoom).ceil() as i32;
+        self.notch = (less(self.notch.0), less(self.notch.1));
+        self
     }
 
     /// Treats an area as full of text. In samples.
@@ -133,7 +142,7 @@ impl ScreenMap {
 
     /// The position covering the least, preferring the upper middle between equally good ones.
     pub fn best(&self, w: usize, h: usize) -> Option<Area> {
-        self.best_beside(notch_room(), w, h)
+        self.best_beside(self.notch, w, h)
     }
 
     fn best_beside(&self, (above, below): (i32, i32), w: usize, h: usize) -> Option<Area> {

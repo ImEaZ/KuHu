@@ -745,6 +745,18 @@ fn said_until(let_go: Instant, waiting: impl Iterator<Item = Vec<f32>>) -> Vec<f
     sound
 }
 
+/// Listens to the sentence once more if it may contain a name from the screen that was not in the word
+/// list. That takes as long as the first time, so it only happens for such sentences.
+fn check_names(stt: &mut TranscribeEngine, corrector: &ContextSpeechCorrector, text: &mut String) {
+    if corrector.is_doubtful(text, stt.expected_names()) {
+        match stt.listen_again(corrector.likely_names(text)) {
+            Ok(Some(better)) => *text = better,
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Could not check the names in a sentence: {e:#}"),
+        }
+    }
+}
+
 /// Runs ONE continuous always-listening mic session across unlimited utterances until muted, device-switched, or shutdown.
 #[allow(clippy::too_many_arguments)]
 fn run_continuous_listening(
@@ -784,6 +796,8 @@ fn run_continuous_listening(
     let mut partials = PartialCapture { hub, event: None, prepared: false };
     let mut stream_active = false;
     let mut last_partial = String::new();
+    // The last sentence that was checked for names on the screen.
+    let mut checked = String::new();
     let mut speech_frames = 0usize;
     let mut quiet_frames = 0usize;
     let mut exit_reason = ListenExit::Muted;
@@ -905,6 +919,11 @@ fn run_continuous_listening(
                         (false, false) => Expected::Request,
                     });
                     stt.begin_stream()?;
+                    // The names in the window in front help to understand the sentence.
+                    #[cfg(not(target_os = "linux"))]
+                    if !standby && !playback {
+                        hub.note_speech_pause();
+                    }
                     stream_active = true;
                     utterance = crate::steerer::next_session();
                     utterance_onset_ms = Some(now_ms);
@@ -963,7 +982,12 @@ fn run_continuous_listening(
             // isn't worth the work.
             let not_called = standby && !playback && speech_frames > 63 && !last_partial.is_empty()
                 && !kuhu_core::name::may_call(&last_partial);
-            let heard = if not_called { None } else { stt.feed_voiced(&frame, voiced).ok() };
+            let mut heard = if not_called { None } else { stt.feed_voiced(&frame, voiced).ok() };
+            let may_check = contextual_correction && !standby && !playback;
+            if may_check && stt.decoded_through_pause() && let Some(text) = &mut heard && *text != checked {
+                check_names(stt, corrector, text);
+                checked.clone_from(text);
+            }
             if let Some(text) = heard {
                 // D4.1 §2: Preserve trailing decoder boundary information BEFORE trimming!
                 let had_trailing_ws = text.ends_with(char::is_whitespace);
@@ -985,6 +1009,9 @@ fn run_continuous_listening(
                     last_partial = trimmed.to_string();
                     #[cfg(not(target_os = "linux"))]
                     { ui.write().partial_transcript = last_partial.clone(); }
+                    if contextual_correction {
+                        stt.expect_names(corrector.likely_names(&last_partial));
+                    }
 
                     let confirming = confirm_intercept.load(Ordering::Relaxed);
                     let stop = !confirming && is_immediate_stop(&last_partial);
@@ -1155,6 +1182,10 @@ fn run_continuous_listening(
             let vad_done = ended || quiet_frames >= silence_limit || navigation_done || sentence_done || short;
             let max_len = speech_frames >= 900;
             if (finish && acc.len() < 512) || vad_done || max_len {
+                if may_check && !stt.decoded_through_pause() {
+                    let mut text = stt.decode_rest();
+                    check_names(stt, corrector, &mut text);
+                }
                 let final_text = if not_called { String::new() } else { stt.finalize().unwrap_or_else(|_| last_partial.clone()) };
                 let chosen_raw = if final_text.trim().is_empty() {
                     last_partial.trim().to_string()

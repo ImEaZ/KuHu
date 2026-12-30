@@ -15,7 +15,7 @@ pub use follow::{Bounds, Found, Locate, Pin, corner, is_own_window, window_for};
 pub use ink::Ink;
 
 use crate::panel::scale_at;
-use crate::typography::{draw_text, inter, measure_text};
+use crate::typography::{draw_text, inter, measure_text, text_zoom};
 use anyhow::{Result, anyhow};
 use mark::{LETTERS, Mark, Picture, Style, join};
 use serde::{Deserialize, Serialize};
@@ -241,7 +241,7 @@ pub fn show_marks(marks: Vec<NewMark>, duration_ms: u64, append: bool, cursor: O
         for (items, mark) in groups {
             let bounds = items.iter().map(AnnotationItem::bounds).reduce(|a, b| (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))).unwrap_or_default();
             let unit = scale_at((bounds.0 + bounds.2) / 2, (bounds.1 + bounds.3) / 2);
-            let letters = mark.letters.unwrap_or(LETTERS).clamp(11., 72.);
+            let letters = (mark.letters.unwrap_or(LETTERS) * text_zoom()).clamp(11., 110.);
             let style = Style { unit, letters, badge: mark.badge.as_deref(), hurry: several, read: false, middle: mark.middle };
             let Some(drawn) = Mark::new(&items, start, &style) else { continue };
             start = drawn.lifted().map_or(start, |at| at + Duration::from_millis(70));
@@ -308,7 +308,7 @@ impl Scene {
 
     /// Adds a mark that is drawn from `start` on.
     pub fn add(&mut self, mark: NewMark, start: Instant) -> Vec<Ink> {
-        let style = Style { unit: 1., letters: mark.letters.unwrap_or(LETTERS), badge: mark.badge.as_deref(), hurry: false, read: false, middle: mark.middle };
+        let style = Style { unit: 1., letters: mark.letters.unwrap_or(LETTERS) * text_zoom(), badge: mark.badge.as_deref(), hurry: false, read: false, middle: mark.middle };
         let Some(mut new) = Mark::new(std::slice::from_ref(&mark.item), start, &style) else { return Vec::new() };
         let taken: Vec<_> = self.marks.iter().flat_map(|m| std::iter::once(m.bounds()).chain(m.words())).collect();
         if let Some(seat) = look::seat_on(&new.ask(0), &self.screen, &taken) {
@@ -363,6 +363,7 @@ fn hints(items: &[AnnotationItem]) -> Option<Picture> {
             pixmap.stroke_path(&path, &paint, &Pen { width: 1.8 * unit, ..Pen::default() }, Transform::identity(), None);
         }
         let Some(label) = label else { continue };
+        let unit = unit * text_zoom();
         let size = 12. * unit;
         let text = crate::typography::fit(label, size, Some(font), 200. * unit);
         let (tw, th) = (measure_text(&text, size, Some(font)) + 9. * unit, 17. * unit);

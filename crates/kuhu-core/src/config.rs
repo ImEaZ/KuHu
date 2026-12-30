@@ -222,6 +222,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_screen_text_percent() -> u32 {
+    130
+}
+
 fn default_speaker_threshold() -> f32 {
     0.72
 }
@@ -719,6 +723,9 @@ pub struct AppConfig {
     pub max_steps: usize,
     pub animate_cursor: bool,
     pub cursor_glide_ms: u64,
+    /// Clicks when the agent cursor has reached the place instead of while it is on its way.
+    #[serde(default = "default_true")]
+    pub click_waits_for_cursor: bool,
     pub dom_event_steering: bool,
     pub dom_debounce_ms: u64,
     pub human_override_enabled: bool,
@@ -756,6 +763,9 @@ pub struct AppConfig {
     /// It has a new name in the file, because older versions saved `false` there without being asked.
     #[serde(default = "default_answers_on_screen", rename = "write_answers_on_screen")]
     pub answers_on_screen: bool,
+    /// Size of replies and of labels drawn on the screen. At 100 the letters of a reply are 17 points high.
+    #[serde(default = "default_screen_text_percent")]
+    pub screen_text_percent: u32,
     /// Closing the companion window hides it to the system tray and keeps the Dynamic Notch & hotkeys active
     #[serde(default = "default_true")]
     pub close_to_tray: bool,
@@ -808,6 +818,7 @@ impl Default for AppConfig {
             max_steps: 0,
             animate_cursor: true,
             cursor_glide_ms: 180,
+            click_waits_for_cursor: true,
             dom_event_steering: true,
             dom_debounce_ms: 85,
             human_override_enabled: false,
@@ -822,6 +833,7 @@ impl Default for AppConfig {
             hide_notch: false,
             pointer_context: true,
             answers_on_screen: default_answers_on_screen(),
+            screen_text_percent: default_screen_text_percent(),
             close_to_tray: true,
             launch_at_startup: false,
             excluded_apps: default_excluded_apps(),
@@ -1329,6 +1341,8 @@ mod tests {
         assert!(fields.remove("floating_notch").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("write_answers_on_screen").is_some());
+        assert!(fields.remove("screen_text_percent").is_some());
+        assert!(fields.remove("click_waits_for_cursor").is_some());
         fields.insert("answers_on_screen".into(), false.into());
         assert!(fields.remove("close_to_tray").is_some());
         assert!(fields.remove("launch_at_startup").is_some());
@@ -1337,6 +1351,8 @@ mod tests {
         assert!(!cfg.bottom_notch);
         assert!(!cfg.hide_notch);
         assert_eq!(cfg.answers_on_screen, cfg!(windows), "what an older version saved doesn't count");
+        assert_eq!(cfg.screen_text_percent, 130, "larger than before there was a choice");
+        assert!(cfg.click_waits_for_cursor);
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);

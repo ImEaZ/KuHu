@@ -3,7 +3,7 @@ use kuhu_agent::{AgentHarness, harness::{Activity, LiveStatus}};
 use kuhu_core::{AppConfig, NotchMode, SteeringHub};
 use kuhu_voice::VoiceEngine;
 use fontdue::Font;
-use kuhu_cursor::typography::{inter, char_advance, draw_text};
+use kuhu_cursor::typography::{inter, char_advance, draw_text, text_zoom};
 use keyframe::ease;
 use keyframe::functions::{EaseInOutCubic, EaseInOutQuart, EaseInOutQuad, EaseOutCubic};
 use parking_lot::RwLock;
@@ -482,7 +482,7 @@ fn compact_output_lines(output: &str, font: Option<&Font>, scale: f32) -> Vec<St
         return Vec::new();
     }
     let max_w = (COMPACT_W as f32 - 74.0) * scale;
-    let px = 11.8 * scale;
+    let px = 11.8 * scale * text_zoom();
     wrap_text_lines(trimmed, font, px, max_w, usize::MAX)
 }
 
@@ -505,7 +505,7 @@ fn reply_height(lines: &[String]) -> f32 {
     }
     let nav = if lines.len() > REPLY_PAGE_LINES { REPLY_NAV_H } else { 0. };
     let n = reply_page_size(lines.len()) as f32;
-    (COMPACT_OUT_PAD_TOP + n * COMPACT_OUT_LINE_H + COMPACT_OUT_PAD_BOT + nav).max(34.0)
+    (COMPACT_OUT_PAD_TOP + n * COMPACT_OUT_LINE_H * text_zoom() + COMPACT_OUT_PAD_BOT + nav).max(34.0)
 }
 
 fn compact_hide_button_bounds(lw: f32) -> (f32, f32, f32, f32) {
@@ -949,8 +949,8 @@ fn tick_notch_animation(hwnd: Window) {
         }
         if !compact_output_visible {
             st.reply_lines.clear();
-        } else if st.reply_lines.is_empty() || st.page_scale != st.scale {
-            st.page_scale = st.scale;
+        } else if st.reply_lines.is_empty() || st.page_scale != st.scale * text_zoom() {
+            st.page_scale = st.scale * text_zoom();
             st.reply_lines = compact_output_lines(&live.output_text, st.font_reg, st.scale);
             st.output_page = st.output_page.min(st.reply_lines.len().div_ceil(REPLY_PAGE_LINES).saturating_sub(1));
         }
@@ -1625,11 +1625,12 @@ fn paint_compact_notch(
                 fallback = compact_output_lines(rows.output, Some(fr), scale);
                 &fallback[..]
             } else { rows.reply_lines };
+            let (zoom, line_h) = (text_zoom(), COMPACT_OUT_LINE_H * text_zoom());
             let px = 11.8 * scale;
             let pages = lines.len().div_ceil(REPLY_PAGE_LINES);
             let page = rows.output_page.min(pages.saturating_sub(1));
             let page_size = reply_page_size(lines.len());
-            if pages > 1 && extra_h >= page_size as f32 * COMPACT_OUT_LINE_H + 35. {
+            if pages > 1 && extra_h >= page_size as f32 * line_h + 35. {
                 let baseline = ((lh - 11.) * scale) as i32;
                 let number = format!("{} / {pages}", page + 1);
                 for (label, x, enabled) in [
@@ -1643,7 +1644,7 @@ fn paint_compact_notch(
             }
             let visible = lines.chunks(page_size).nth(page).unwrap_or_default();
             for (i, line) in visible.iter().enumerate() {
-                let ly = top_y + COMPACT_OUT_PAD_TOP + 11.5 + (i as f32) * COMPACT_OUT_LINE_H;
+                let ly = top_y + COMPACT_OUT_PAD_TOP + 11.5 * zoom + (i as f32) * line_h;
                 if ly + 4.0 > lh {
                     break;
                 }
@@ -1651,7 +1652,7 @@ fn paint_compact_notch(
                     &mut frame,
                     fr,
                     line,
-                    px,
+                    px * zoom,
                     (16.0 * scale) as i32,
                     (ly * scale) as i32,
                     scale_rgb((236, 236, 240), out_alpha),

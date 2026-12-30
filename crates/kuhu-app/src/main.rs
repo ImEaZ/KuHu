@@ -380,6 +380,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Commands::Snap { out, tab } => {
+            kuhu_cursor::set_text_size(AppConfig::load().screen_text_percent);
             if tab == "notch" { return notch::preview(&out); }
             if tab == "annotations" { return kuhu_cursor::annotate::preview(&out); }
             let t = match tab.to_ascii_lowercase().as_str() {
@@ -437,6 +438,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         kuhu_cursor::screenshot::request_screen_recording();
     }
     let cfg = Arc::new(RwLock::new(AppConfig::load()));
+    kuhu_cursor::set_text_size(cfg.read().screen_text_percent);
     let pointer_config = Arc::clone(&cfg);
     let hub = SteeringHub::new().with_point_reader(move |text| {
         if !kuhu_core::steer::pointing_question(text) || !pointer_config.try_read()?.pointer_context {

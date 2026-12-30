@@ -1,5 +1,13 @@
 use super::super::*;
 
+/// Sizes to choose from for replies and labels on the screen, in percent.
+const TEXT_SIZES: [(&str, u32); 4] = [("Small", 100), ("Medium", 130), ("Large", 160), ("Extra large", 200)];
+
+fn show_text_size() {
+    let sample = "Replies and labels are this large. คำตอบและป้ายบนจอจะใหญ่เท่านี้";
+    kuhu_cursor::show_caption(sample, std::time::Duration::from_secs(4));
+}
+
 pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     let line = || if stack { col().w_full().gap(8.) } else { row().w_full().items_center().justify_between().gap(12.) };
     let label_column = || if stack { col().w_full() } else { col().grow(1.).shrink().min_w(0.) };
@@ -7,6 +15,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
         NotchMode::Compact => 0,
         NotchMode::Detailed => 1,
     };
+    let text_size_idx = (0..TEXT_SIZES.len()).min_by_key(|i| TEXT_SIZES[*i].1.abs_diff(s.cfg_snapshot.screen_text_percent)).unwrap_or(1);
     let appearance = section_card(
         "Window and startup",
         col()
@@ -92,6 +101,31 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 },
                 k,
             ))
+            .child(
+                line()
+                    .child(
+                        label_column()
+                            .gap(2.0)
+                            .child(text("Text size on screen").font(inter_style(13.0, 500.0).lh(16.0)).color(text_primary()))
+                            .child(
+                                text("Size of replies and of the labels drawn on your screen. Choosing one shows a sample.")
+                                    .font(inter_style(11.5, 400.0).lh(15.0))
+                                    .color(text_dim())
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        SegmentedControl::new(&TEXT_SIZES.map(|size| size.0), Some(text_size_idx))
+                            .key("seg-text-size")
+                            .fit()
+                            .on_pick(|s: &mut CompanionState, idx: usize, _| {
+                                s.cfg_snapshot.screen_text_percent = TEXT_SIZES[idx].1;
+                                s.commit_config(true);
+                                if s.deps.is_some() { show_text_size(); }
+                            })
+                            .build(k),
+                    ),
+            )
             .child(toggle_row(
                 &format!("Close to {TRAY}"),
                 &format!("Closing the window hides it to the {TRAY} while keeping the Dynamic Notch and shortcuts active."),
@@ -138,6 +172,17 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                 "sw-cursor",
                 |s: &mut CompanionState| {
                     s.cfg_snapshot.animate_cursor = !s.cfg_snapshot.animate_cursor;
+                    s.commit_config(true);
+                },
+                k,
+            ))
+            .child(toggle_row(
+                "Click when the cursor arrives",
+                "Shows where each click goes before it happens. Adds up to a quarter of a second.",
+                s.cfg_snapshot.click_waits_for_cursor,
+                "sw-cursor-wait",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.click_waits_for_cursor = !s.cfg_snapshot.click_waits_for_cursor;
                     s.commit_config(true);
                 },
                 k,

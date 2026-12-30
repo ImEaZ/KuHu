@@ -321,6 +321,11 @@ fn lookup(table: &[(&'static str, &[&str])], text: &str) -> Option<&'static str>
     table.iter().find(|(_, forms)| forms.iter().any(|f| same(f, text))).map(|(english, _)| *english)
 }
 
+/// Whether the text has the usual Thai spelling of an app, a site or a folder, such as "ดาวน์โหลด".
+pub fn spells_target(text: &str) -> bool {
+    TARGETS.iter().flat_map(|(_, spellings)| *spellings).any(|s| s.chars().count() > 3 && text.contains(s))
+}
+
 fn target(text: &str) -> Option<String> {
     if let Some(folder) = after(text, "โฟลเดอร์") {
         return lookup(FOLDERS, folder).map(Into::into);

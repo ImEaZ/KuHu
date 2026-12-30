@@ -5,6 +5,7 @@ use crate::annotate::toward;
 use crate::panel::{Panel, caption_screen_at, escape_down, next_frame, pump_messages};
 use crate::placement::{self, CELL, ScreenMap};
 use crate::screenshot::capture_without;
+use crate::typography::text_zoom;
 use crate::words::{JOINT, mark_thai_words};
 use card::{Card, MARGIN, MAX_LINES, even_column, lines, size};
 use std::sync::{OnceLock, mpsc};
@@ -76,19 +77,31 @@ pub(crate) struct Screen {
     pub bounds: (i32, i32, i32, i32),
     /// Pixels per point.
     pub scale: f32,
+    /// How many points of the display make one here. Larger text is laid out on a smaller display.
+    pub zoom: f32,
 }
 
 impl Screen {
     /// Screen positions per point. Only Windows counts them in pixels.
     fn unit(&self) -> f32 {
-        if cfg!(windows) { self.scale } else { 1. }
+        if cfg!(windows) { self.scale } else { self.zoom }
+    }
+
+    fn zoomed(self, zoom: f32) -> Self {
+        let less = |v: i32| (v as f32 / zoom).round() as i32;
+        let (l, t, r, b) = self.bounds;
+        Self { bounds: (less(l), less(t), less(r), less(b)), scale: self.scale * zoom, zoom: self.zoom * zoom }
+    }
+
+    fn at(x: i32, y: i32) -> Option<Self> {
+        caption_screen_at(x, y).map(|screen| screen.zoomed(text_zoom()))
     }
 
     /// The display with the pointer, unless KuHu itself moves it just now.
     fn with_pointer() -> Option<Self> {
         if crate::input::is_synthetic_pointer_active() { return None }
         let (x, y) = crate::input::cursor_pos()?;
-        caption_screen_at(x, y)
+        Self::at(x, y)
     }
 }
 
@@ -256,9 +269,10 @@ impl Shown {
         self.clear = toward(self.clear, clear, ms / 110.);
         let alpha = self.veil * self.clear;
         if (changed || alpha != self.alpha) && let Some(picture) = self.card.picture() {
-            let scale = self.screen.scale;
+            let Screen { scale, zoom, .. } = self.screen;
             let margin = (MARGIN * scale).round() / scale;
-            panel.present_scaled(self.spot.x - margin as i32, self.spot.y - margin as i32, &picture, scale, alpha);
+            let at = |v: i32| ((v as f32 - margin) * zoom).round() as i32;
+            panel.present_scaled(at(self.spot.x), at(self.spot.y), &picture, scale / zoom, alpha);
             if self.alpha == 0. && alpha > 0. {
                 panel.raise();
                 panel.set_visible(true);
@@ -323,8 +337,8 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
                 _ => {
                     count += 1;
                     panel.set_visible(false);
-                    let screen = Screen::with_pointer().or_else(|| caption_screen_at(0, 0));
-                    answer = Some(Answer::new(count, text, stay, screen.unwrap_or(Screen { bounds: (0, 0, 1280, 720), scale: 1. })));
+                    let screen = Screen::with_pointer().or_else(|| Screen::at(0, 0));
+                    answer = Some(Answer::new(count, text, stay, screen.unwrap_or(Screen { bounds: (0, 0, 1280, 720), scale: 1., zoom: 1. })));
                 }
             }
         }
@@ -370,7 +384,8 @@ fn place(screen: Screen, text: &str, arriving: bool, current: Option<(Spot, usiz
     let area = (units(left), units(top), units(right - left), units(bottom - top));
     let mut map = capture_without(Some(TITLE), area, cols, rows)
         .ok()
-        .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
+        .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize))
+        .map(|map| map.zoomed(screen.zoom));
     if let Some(map) = &mut map {
         // Pictures of the screen leave out marks. A new answer isn't written under the pointer either.
         let pointer = crate::input::cursor_pos().filter(|_| current.is_none()).map(|(x, y)| (x - 30, y - 30, x + 30, y + 30));
@@ -464,9 +479,9 @@ mod tests {
 
     #[test]
     fn one_answer_follows_the_pointer_while_it_arrives_and_once_it_is_complete() {
-        let main = Screen { bounds: (0, 0, 1440, 900), scale: 2. };
-        let left = Screen { bounds: (-1280, 0, 0, 720), scale: 1. };
-        let above = Screen { bounds: (0, -900, 1600, 0), scale: 1. };
+        let main = Screen { bounds: (0, 0, 1440, 900), scale: 2., zoom: 1. };
+        let left = Screen { bounds: (-1280, 0, 0, 720), scale: 1., zoom: 1. };
+        let above = Screen { bounds: (0, -900, 1600, 0), scale: 1., zoom: 1. };
         let look = |answer: &mut Answer| {
             let job = answer.job().unwrap();
             let place = place_on(job.screen, None, &job.text, job.arriving, job.current);
@@ -509,7 +524,7 @@ mod tests {
     #[test]
     fn each_display_uses_its_own_background_and_position() {
         for (x, y, level) in [(-800, 0, 250), (0, -600, 12)] {
-            let screen = Screen { bounds: (x, y, x + 800, y + 600), scale: 1. };
+            let screen = Screen { bounds: (x, y, x + 800, y + 600), scale: 1., zoom: 1. };
             let map = ScreenMap::new(&vec![level; 400 * 300 * 4], 400, 300).unwrap();
             let place = place_on(screen, Some(&map), "The answer is 42.", false, None).unwrap();
             assert_eq!(place.0.light, level == 12, "a light shape on a dark screen");

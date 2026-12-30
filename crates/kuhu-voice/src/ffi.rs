@@ -4,6 +4,8 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::corrector::LikelyNames;
+
 pub const TRANSCRIBE_OK: c_int = 0;
 pub const TRANSCRIBE_ERR_OUTPUT_REPETITION: c_int = 19;
 pub const TRANSCRIBE_BACKEND_AUTO: c_int = 0;
@@ -245,6 +247,17 @@ impl SttModelFamily {
         (self == Self::TyphoonThai).then(|| expected.thai_hints())
     }
 
+    /// The same prompt with a list of names. They take the place of the usual words once the sentence
+    /// sounds like one of them. Before that, a Thai command such as "เปิดเครื่องคิดเลข" needs those words.
+    fn prompt_with(self, likely: &LikelyNames) -> Option<CString> {
+        if self != Self::TyphoonThai || likely.names.is_empty() {
+            return None;
+        }
+        let names = likely.names.join(" ").replace('\n', " ");
+        let usual = Expected::Request.thai_hints().to_str().ok()?.trim_end_matches("\nThai");
+        CString::new(if likely.mentioned { format!("{names}\nThai") } else { format!("{usual} {names}\nThai") }).ok()
+    }
+
     /// When output starts looping, the engine drops the repeats and keeps the text before them.
     /// Qwen3 does this now and then on real speech, and losing the whole window would be worse.
     fn has_transcript(self, status: c_int) -> bool {
@@ -467,6 +480,10 @@ pub struct TranscribeEngine {
     cohere_vietnamese: bool,
     romanian_speech: bool,
     expected: Expected,
+    /// Used instead of the words for `expected` once the sentence says what it may be about.
+    names: Option<CString>,
+    /// What is in `names`, unless the usual words are there too. Among those a name is easily missed.
+    told: Vec<String>,
     model_label: String,
     fn_status_string: FnStatusString,
     fn_run_params_init: FnRunParamsInit,
@@ -623,6 +640,8 @@ impl TranscribeEngine {
                 cohere_vietnamese: false,
                 romanian_speech: false,
                 expected: Expected::Request,
+                names: None,
+                told: Vec::new(),
                 model_label,
                 fn_status_string,
                 fn_run_params_init,
@@ -691,7 +710,7 @@ impl TranscribeEngine {
             if let Some(language) = self.model_family.language(self.cohere_vietnamese) {
                 run_params.language = language.as_ptr();
             }
-            if let Some(prompt) = self.model_family.prompt(self.expected) {
+            if let Some(prompt) = self.names.as_deref().or(self.model_family.prompt(self.expected)) {
                 run_params.prompt = prompt.as_ptr();
             }
             let rc = fn_run(
@@ -896,6 +915,51 @@ impl TranscribeEngine {
     /// What to listen for from the next sentence on.
     pub fn expect(&mut self, expected: Expected) {
         self.expected = expected;
+        self.names = None;
+        self.told.clear();
+    }
+
+    /// Names that the sentence being spoken may contain, for the next times it is decoded. With only
+    /// a few likely names in the list, the model writes far more of them the way they are spelled.
+    pub fn expect_names(&mut self, likely: LikelyNames) {
+        if self.expected == Expected::Request && let Some(prompt) = self.model_family.prompt_with(&likely) {
+            self.names = Some(prompt);
+            self.told = if likely.mentioned { likely.names } else { Vec::new() };
+        }
+    }
+
+    pub fn expected_names(&self) -> &[String] {
+        &self.told
+    }
+
+    /// Decodes the words since the last break once more with these names. Returns the whole sentence.
+    pub fn listen_again(&mut self, likely: LikelyNames) -> Result<Option<String>> {
+        if likely.names.is_empty() || self.moonshine_window.window_pcm.is_empty() || self.model_family != SttModelFamily::TyphoonThai {
+            return Ok(None);
+        }
+        self.expect_names(likely);
+        let pcm = self.moonshine_window.window_pcm[..self.moonshine_window.speech_len(self.model_family)].to_vec();
+        let decoded = self.run_oneshot(&pcm)?;
+        if !decoded.is_empty() {
+            self.moonshine_window.active_text = decoded;
+        }
+        Ok(Some(self.moonshine_window.combined_text()))
+    }
+
+    /// Decodes what is left of the sentence, and returns all of it.
+    pub fn decode_rest(&mut self) -> String {
+        let cur_len = self.moonshine_window.window_pcm.len();
+        if self.moonshine_window.voiced_samples >= 3_200
+            && cur_len > self.moonshine_window.last_decoded_len
+            && !self.moonshine_window.has_decoded_tail(self.model_family)
+        {
+            let pcm = self.moonshine_window.window_pcm[..self.moonshine_window.speech_len(self.model_family)].to_vec();
+            if let Ok(decoded) = self.run_oneshot(&pcm) {
+                self.moonshine_window.active_text = decoded;
+            }
+            self.moonshine_window.last_decoded_len = cur_len;
+        }
+        self.moonshine_window.combined_text()
     }
 
     /// A cadence partial may lag the user's last word. Only a decode that
@@ -912,18 +976,7 @@ impl TranscribeEngine {
             return Ok(String::new());
         }
         if self.uses_windowed_run() {
-            let cur_len = self.moonshine_window.window_pcm.len();
-            if self.moonshine_window.voiced_samples >= 3_200
-                && cur_len > self.moonshine_window.last_decoded_len
-                && !self.moonshine_window.has_decoded_tail(self.model_family)
-            {
-                let len = self.moonshine_window.speech_len(self.model_family);
-                let pcm = std::mem::take(&mut self.moonshine_window.window_pcm);
-                if let Ok(decoded) = self.run_oneshot(&pcm[..len]) {
-                    self.moonshine_window.active_text = decoded;
-                }
-            }
-            let full = self.moonshine_window.combined_text();
+            let full = self.decode_rest();
             self.moonshine_window.reset();
             self.stream_active = false;
             return Ok(full);
@@ -1062,8 +1115,14 @@ mod tests {
             assert!(hints.split(' ').count() <= 50, "trained with short lists");
         }
         assert!(typhoon.is_windowed() && typhoon.language(false).is_none());
+        let names = LikelyNames { names: vec!["Claude Code".into(), "Audacity".into()], mentioned: true };
+        assert_eq!(typhoon.prompt_with(&names).unwrap().as_c_str(), c"Claude Code Audacity\nThai");
+        let unsure = typhoon.prompt_with(&LikelyNames { mentioned: false, ..names.clone() }).unwrap();
+        assert!(unsure.to_str().unwrap().contains("เครื่องคิดเลข") && unsure.to_str().unwrap().ends_with(" Claude Code Audacity\nThai"));
+        assert_eq!(unsure.to_str().unwrap().matches('\n').count(), 1);
+        assert!(typhoon.prompt_with(&LikelyNames::default()).is_none(), "the usual words stay");
         for family in [SttModelFamily::Qwen3Asr, SttModelFamily::CohereTranscribe2, SttModelFamily::ParakeetUltra] {
-            assert!(family.prompt(Expected::Name).is_none(), "{family:?}");
+            assert!(family.prompt(Expected::Name).is_none() && family.prompt_with(&names).is_none(), "{family:?}");
         }
     }
 
