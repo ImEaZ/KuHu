@@ -12,13 +12,13 @@
 - During an interruption, the latest partial transcript appears in light gray. Older words scroll out of view as you speak.
 - Replies expand below the compact bar. **Hide** dismisses the current reply. A new reply opens the drawer again.
 - **Hide notch** in **Settings → Controls** keeps the notch off screen. Shortcuts, the tray icon and **Esc** still work.
-- **Close to tray** in the same place keeps BUA Dive running when you close its window. Right-clicking the tray icon now opens a menu with **Open** and **Quit**.
-- Launching BUA Dive again shows the copy that is already running, including one hidden in the tray.
+- **Close to tray** in the same place keeps KuHu running when you close its window. Right-clicking the tray icon now opens a menu with **Open** and **Quit**.
+- Launching KuHu again shows the copy that is already running, including one hidden in the tray.
 - **Stop** appears only during an active task. Stop or **Esc** cancels work. Background startup messages no longer cover active tasks or stay stuck when provider sessions start together.
 
 ## Desktop control
 
-- **Dive Lens** pins the control beneath your pointer with **Alt+Shift+L** by default. Point at a button, use the shortcut and ask “What does this do?”
+- **KuHu Lens** pins the control beneath your pointer with **Alt+Shift+L** by default. Point at a button, use the shortcut and ask “What does this do?”
 - Dense browser pages prioritize focused controls and text fields. Duplicate navigation elements take less space.
 - Drawing tasks track shape bounds for connectors and layering. Paint and Excalidraw have additional guidance for fills and editable shapes. A blank canvas or failed verification should no longer count as success.
 - Pointer-independent mode is optional in **Settings → Controls**. Some applications still require foreground interaction.

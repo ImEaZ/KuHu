@@ -1,13 +1,13 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/buadive-core",
-    "crates/buadive-uia",
-    "crates/buadive-cursor",
-    "crates/buadive-providers",
-    "crates/buadive-voice",
-    "crates/buadive-agent",
-    "crates/buadive-app",
+    "crates/kuhu-core",
+    "crates/kuhu-uia",
+    "crates/kuhu-cursor",
+    "crates/kuhu-providers",
+    "crates/kuhu-voice",
+    "crates/kuhu-agent",
+    "crates/kuhu-app",
 ]
 
 [workspace.package]
@@ -53,11 +53,13 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
 ] }
@@ -73,12 +75,12 @@ objc2-screen-capture-kit = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
 
-buadive-core = { path = "crates/buadive-core" }
-buadive-uia = { path = "crates/buadive-uia" }
-buadive-cursor = { path = "crates/buadive-cursor" }
-buadive-providers = { path = "crates/buadive-providers" }
-buadive-voice = { path = "crates/buadive-voice" }
-buadive-agent = { path = "crates/buadive-agent" }
+kuhu-core = { path = "crates/kuhu-core" }
+kuhu-uia = { path = "crates/kuhu-uia" }
+kuhu-cursor = { path = "crates/kuhu-cursor" }
+kuhu-providers = { path = "crates/kuhu-providers" }
+kuhu-voice = { path = "crates/kuhu-voice" }
+kuhu-agent = { path = "crates/kuhu-agent" }
 
 [profile.release]
 opt-level = 3
