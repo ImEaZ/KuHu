@@ -2,11 +2,7 @@
 mod card;
 
 use crate::annotate::toward;
-use crate::panel::{Panel, escape_down, main_scale, next_frame, pump_messages};
-#[cfg(windows)]
-use crate::panel::main_work_area;
-#[cfg(unix)]
-use crate::panel::monitor_at;
+use crate::panel::{Panel, caption_screen_at, escape_down, next_frame, pump_messages};
 use crate::placement::{self, CELL, NOTCH, ScreenMap};
 use crate::screenshot::capture_without;
 use crate::words::{JOINT, mark_thai_words};
@@ -25,6 +21,8 @@ const FADE: f32 = 150.;
 const UNDER_POINTER: f32 = 0.12;
 /// How often the place is checked while text is showing.
 const RECHECK: Duration = Duration::from_millis(500);
+/// How often it looks which display the pointer is on.
+const FOLLOW: Duration = Duration::from_millis(80);
 
 enum Message {
     /// An answer so far. More may follow.
@@ -32,8 +30,8 @@ enum Message {
     /// A whole answer, and how long it stays once written out.
     Whole(String, Duration),
     Clear,
-    /// Where the answer with this number may go.
-    Place(u64, Option<(Spot, usize)>),
+    /// Where the answer with this number may go on a display.
+    Place(u64, Screen, Option<(Spot, usize)>),
 }
 
 /// Long enough to read, including the time to notice it.
@@ -41,8 +39,9 @@ pub fn reading_time(text: &str) -> Duration {
     Duration::from_millis((5000 + 380 * kuhu_core::thai::word_count(text) as u64).clamp(8000, 45_000))
 }
 
-/// Writes click-through text on the emptiest part of the main display, moving if that fills up.
-/// Finishes an answer started with `stream_caption`. Esc hides it.
+/// Writes click-through text on the emptiest part of the display with the pointer, moving if that
+/// fills up or the pointer goes to another display. Finishes an answer started with
+/// `stream_caption`. Esc hides it.
 pub fn show_caption(text: &str, duration: Duration) {
     send(Message::Whole(text.to_owned(), duration));
 }
@@ -70,6 +69,29 @@ fn send(message: Message) {
     let _ = tx.send(message);
 }
 
+/// A display that answers can be written on.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Screen {
+    /// Left, top, right and bottom in points, without the taskbar.
+    pub bounds: (i32, i32, i32, i32),
+    /// Pixels per point.
+    pub scale: f32,
+}
+
+impl Screen {
+    /// Screen positions per point. Only Windows counts them in pixels.
+    fn unit(&self) -> f32 {
+        if cfg!(windows) { self.scale } else { 1. }
+    }
+
+    /// The display with the pointer, unless KuHu itself moves it just now.
+    fn with_pointer() -> Option<Self> {
+        if crate::input::is_synthetic_pointer_active() { return None }
+        let (x, y) = crate::input::cursor_pos()?;
+        caption_screen_at(x, y)
+    }
+}
+
 /// The top left corner of an answer in points, and the widest a line may be.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Spot {
@@ -83,6 +105,7 @@ struct Spot {
 /// Looking at the screen takes a few frames, so another thread does it.
 struct Job {
     id: u64,
+    screen: Screen,
     text: String,
     arriving: bool,
     current: Option<(Spot, usize)>,
@@ -91,6 +114,8 @@ struct Job {
 struct Answer {
     id: u64,
     text: String,
+    /// Where it belongs. It is still shown on another display until it has a place here.
+    screen: Screen,
     /// How long it stays once written out. `None` while more text may arrive.
     stay: Option<Duration>,
     /// `None` until it has a place.
@@ -101,11 +126,12 @@ struct Answer {
 
 struct Shown {
     card: Card,
+    screen: Screen,
     spot: Spot,
     /// Lines there is room for.
     room: usize,
     /// Where it goes as soon as it has faded.
-    next: Option<(Spot, usize)>,
+    next: Option<(Screen, Spot, usize)>,
     /// A better place seen by the last check. Moving waits for a second one, so a passing change is ignored.
     unsettled: bool,
     checked: Instant,
@@ -117,8 +143,15 @@ struct Shown {
 }
 
 impl Answer {
-    fn new(id: u64, text: String, stay: Option<Duration>) -> Self {
-        Self { id, text, stay, shown: None, asked: false, leaving: false }
+    fn new(id: u64, text: String, stay: Option<Duration>, screen: Screen) -> Self {
+        Self { id, text, screen, stay, shown: None, asked: false, leaving: false }
+    }
+
+    /// Goes along to another display. What is written stays written.
+    fn follow(&mut self, screen: Screen) {
+        if screen != self.screen {
+            (self.screen, self.asked) = (screen, false);
+        }
     }
 
     fn update(&mut self, text: String, stay: Option<Duration>) {
@@ -137,6 +170,10 @@ impl Answer {
         }
         let current = match &mut self.shown {
             None => None,
+            Some(s) if s.screen != self.screen => {
+                if s.next.is_some_and(|n| n.0 == self.screen) { return None }
+                None
+            }
             Some(s) => {
                 // It gives way to a mark right away, and to anything else after two looks.
                 let covers = placement::marks().iter().any(|m| meets(*m, s.area()));
@@ -150,26 +187,33 @@ impl Answer {
             }
         };
         self.asked = true;
-        Some(Job { id: self.id, text: self.text.clone(), arriving: self.stay.is_none(), current })
+        Some(Job { id: self.id, screen: self.screen, text: self.text.clone(), arriving: self.stay.is_none(), current })
     }
 
-    fn placed(&mut self, place: Option<(Spot, usize)>) {
+    fn placed(&mut self, screen: Screen, place: Option<(Spot, usize)>) {
+        if screen != self.screen {
+            return; // The pointer has left that display.
+        }
         self.asked = false;
         match (&mut self.shown, place) {
             (None, None) => self.leaving = true,
             (None, Some((spot, room))) => {
-                let card = Card::new(&self.text, spot.width, spot.light, main_scale(), self.stay.is_some());
+                let card = Card::new(&self.text, spot.width, spot.light, screen.scale, self.stay.is_some());
                 let mut shown = Shown {
-                    card, spot, room, next: None, unsettled: false, checked: Instant::now(), end: None, veil: 1., clear: 1., alpha: 0.,
+                    card, screen, spot, room, next: None, unsettled: false, checked: Instant::now(), end: None, veil: 1., clear: 1., alpha: 0.,
                 };
                 shown.fit();
                 self.shown = Some(shown);
             }
+            (Some(s), place) if s.screen != screen => match place {
+                Some((spot, room)) => s.next = Some((screen, spot, room)),
+                None => self.screen = s.screen,
+            },
             (Some(s), place) => {
                 s.checked = Instant::now();
                 let Some((spot, room)) = place else { return };
                 let better = spot != s.spot;
-                if better && s.unsettled { s.next = Some((spot, room)); } else if !better { s.room = s.room.max(room); }
+                if better && s.unsettled { s.next = Some((screen, spot, room)); } else if !better { s.room = s.room.max(room); }
                 s.unsettled = better && s.next.is_none();
             }
         }
@@ -188,9 +232,9 @@ impl Shown {
 
     /// Where the whole answer is on the screen.
     fn area(&self) -> (i32, i32, i32, i32) {
-        let (scale, (w, h)) = (main_scale(), self.card.full_size());
+        let (unit, (w, h)) = (self.screen.unit(), self.card.full_size());
         let (x, y) = (self.spot.x as f32, self.spot.y as f32);
-        let px = |v: f32| (v * scale).round() as i32;
+        let px = |v: f32| (v * unit).round() as i32;
         (px(x), px(y), px(x + w), px(y + h))
     }
 
@@ -202,9 +246,9 @@ impl Shown {
         }
         let away = if leaving || self.next.is_some() { 0. } else { 1. };
         self.veil = toward(self.veil, away, ms / FADE);
-        if self.veil == 0. && let Some((spot, room)) = self.next.take() {
-            (self.spot, self.room, changed) = (spot, room, true);
-            self.card.settle(text, spot.width, spot.light);
+        if self.veil == 0. && let Some((screen, spot, room)) = self.next.take() {
+            (self.screen, self.spot, self.room, changed) = (screen, spot, room, true);
+            self.card.settle(text, spot.width, spot.light, screen.scale);
             placement::set_answer(Some(self.area()));
         }
         let under = crate::input::cursor_pos().is_some_and(|(x, y)| meets((x, y, x + 1, y + 1), self.area()));
@@ -212,8 +256,9 @@ impl Shown {
         self.clear = toward(self.clear, clear, ms / 110.);
         let alpha = self.veil * self.clear;
         if (changed || alpha != self.alpha) && let Some(picture) = self.card.picture() {
-            let margin = (MARGIN * main_scale()).round() / main_scale();
-            panel.present_scaled(self.spot.x - margin as i32, self.spot.y - margin as i32, &picture, main_scale(), alpha);
+            let scale = self.screen.scale;
+            let margin = (MARGIN * scale).round() / scale;
+            panel.present_scaled(self.spot.x - margin as i32, self.spot.y - margin as i32, &picture, scale, alpha);
             if self.alpha == 0. && alpha > 0. {
                 panel.raise();
                 panel.set_visible(true);
@@ -228,14 +273,6 @@ fn meets(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
     a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3
 }
 
-fn screen() -> (i32, i32, i32, i32) {
-    #[cfg(windows)]
-    let area = main_work_area();
-    #[cfg(unix)]
-    let area = monitor_at(0, 0);
-    area.unwrap_or((0, 0, 1280, 720))
-}
-
 /// The text without its last word, which may be cut in half while an answer arrives.
 fn whole_words(text: &str) -> Option<String> {
     let marked = mark_thai_words(text);
@@ -247,7 +284,8 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
     let (looker, jobs) = mpsc::channel::<Job>();
     let looking = std::thread::Builder::new().name("kuhu-caption-look".into()).spawn(move || {
         for job in jobs {
-            if news.send(Message::Place(job.id, place(&job.text, job.arriving, job.current))).is_err() { return }
+            let place = place(job.screen, &job.text, job.arriving, job.current);
+            if news.send(Message::Place(job.id, job.screen, place)).is_err() { return }
         }
     });
     if looking.is_err() {
@@ -256,7 +294,7 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
     let mut answer: Option<Answer> = None;
     // Esc was pressed while the answer was arriving, so the rest of it stays hidden.
     let mut dismissed = false;
-    let (mut count, mut busy, mut last) = (0, false, Instant::now());
+    let (mut count, mut busy, mut last, mut followed) = (0, false, Instant::now(), Instant::now());
     loop {
         pump_messages();
         let wait = Duration::from_millis(if answer.is_some() { 25 } else { 150 });
@@ -270,8 +308,8 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
                     dismissed = false;
                     continue;
                 }
-                Message::Place(id, place) => {
-                    if let Some(answer) = answer.as_mut().filter(|a| a.id == id) { answer.placed(place); }
+                Message::Place(id, screen, place) => {
+                    if let Some(answer) = answer.as_mut().filter(|a| a.id == id) { answer.placed(screen, place); }
                     continue;
                 }
             };
@@ -285,7 +323,8 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
                 _ => {
                     count += 1;
                     panel.set_visible(false);
-                    answer = Some(Answer::new(count, text, stay));
+                    let screen = Screen::with_pointer().or_else(|| caption_screen_at(0, 0));
+                    answer = Some(Answer::new(count, text, stay, screen.unwrap_or(Screen { bounds: (0, 0, 1280, 720), scale: 1. })));
                 }
             }
         }
@@ -298,6 +337,10 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
             (current.leaving, dismissed) = (true, current.stay.is_none());
         }
         current.leaving |= current.shown.as_ref().is_some_and(|s| s.end.is_some_and(|end| now >= end));
+        if followed.elapsed() >= FOLLOW {
+            followed = Instant::now();
+            if let Some(screen) = Screen::with_pointer() { current.follow(screen); }
+        }
         if let Some(job) = current.job() {
             let _ = looker.send(job);
         }
@@ -320,28 +363,46 @@ fn run(rx: mpsc::Receiver<Message>, news: mpsc::Sender<Message>) {
 
 /// Where the text goes and how many lines there is room for: a blank area, or the least busy one.
 /// Text already at `current` stays there unless it covers something and another place is clearly better.
-fn place(text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
-    let (left, top, right, bottom) = screen();
+fn place(screen: Screen, text: &str, arriving: bool, current: Option<(Spot, usize)>) -> Option<(Spot, usize)> {
+    let (left, top, right, bottom) = screen.bounds;
     let (cols, rows) = ((right - left) / CELL, (bottom - top) / CELL);
-    let map = capture_without(Some(TITLE), (left, top, right - left, bottom - top), cols, rows)
+    let units = |points: i32| (points as f32 * screen.unit()).round() as i32;
+    let area = (units(left), units(top), units(right - left), units(bottom - top));
+    let mut map = capture_without(Some(TITLE), area, cols, rows)
         .ok()
         .and_then(|bgra| ScreenMap::new(&bgra, cols as usize, rows as usize));
-    let Some(mut map) = map else {
+    if let Some(map) = &mut map {
+        // Pictures of the screen leave out marks. A new answer isn't written under the pointer either.
+        let pointer = crate::input::cursor_pos().filter(|_| current.is_none()).map(|(x, y)| (x - 30, y - 30, x + 30, y + 30));
+        let points = |v: i32| (v as f32 / screen.unit()) as i32;
+        let cell = |v: i32, from: i32| (v - from).max(0) as usize / CELL as usize;
+        for (l, t, r, b) in placement::marks().into_iter().chain(pointer) {
+            let (l, t, r, b) = (points(l), points(t), points(r), points(b));
+            if meets((l, t, r, b), screen.bounds) {
+                map.block((cell(l, left), cell(t, top), cell(r, left) + 1, cell(b, top) + 1));
+            }
+        }
+    }
+    place_on(screen, map.as_ref(), text, arriving, current)
+}
+
+fn place_on(
+    screen: Screen, map: Option<&ScreenMap>, text: &str, arriving: bool, current: Option<(Spot, usize)>,
+) -> Option<(Spot, usize)> {
+    let (left, top, right, bottom) = screen.bounds;
+    let Some(map) = map else {
         // The screen can't be read.
         return current.or_else(|| {
-            let (rows, widest) = lines(text, WIDTHS[0]);
+            let width = WIDTHS[0].min((right - left) as f32 - 2. * MARGIN);
+            if width <= 0. { return None }
+            let (rows, widest) = lines(text, width);
             let (w, h) = size(widest, rows.len());
-            let (x, y) = (left + (right - left - w as i32) / 2, top + ((bottom - top - h as i32) / 3).max(NOTCH));
-            (!rows.is_empty()).then_some((Spot { x, y, width: WIDTHS[0], light: false }, rows.len()))
+            let spare = (bottom - top - h as i32).max(0);
+            let (x, y) = (left + (right - left - w as i32) / 2, top + (spare / 3).max(NOTCH).min(spare));
+            (!rows.is_empty()).then_some((Spot { x, y, width, light: false }, rows.len()))
         });
     };
-    // Pictures of the screen leave out marks. A new answer isn't written under the pointer either.
-    let pointer = crate::input::cursor_pos().filter(|_| current.is_none()).map(|(x, y)| (x - 30, y - 30, x + 30, y + 30));
-    let cell = |v: i32, from: i32| ((v as f32 / main_scale()) as i32 - from).max(0) as usize / CELL as usize;
-    for (l, t, r, b) in placement::marks().into_iter().chain(pointer) {
-        map.block((cell(l, left), cell(t, top), cell(r, left) + 1, cell(b, top) + 1));
-    }
-    pick(&map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
+    pick(map, text, arriving, current.map(|(s, room)| (Spot { x: s.x - left, y: s.y - top, ..s }, room)))
         .map(|(s, room)| (Spot { x: s.x + left, y: s.y + top, ..s }, room))
 }
 
@@ -399,6 +460,62 @@ mod tests {
     fn covered(map: &ScreenMap, spot: Spot, room: usize) -> bool {
         let (w, h) = size(spot.width, room);
         !map.at((spot.x / CELL) as usize, (spot.y / CELL) as usize, (w as i32 / CELL) as usize, (h as i32 / CELL) as usize).unwrap().is_blank()
+    }
+
+    #[test]
+    fn one_answer_follows_the_pointer_while_it_arrives_and_once_it_is_complete() {
+        let main = Screen { bounds: (0, 0, 1440, 900), scale: 2. };
+        let left = Screen { bounds: (-1280, 0, 0, 720), scale: 1. };
+        let above = Screen { bounds: (0, -900, 1600, 0), scale: 1. };
+        let look = |answer: &mut Answer| {
+            let job = answer.job().unwrap();
+            let place = place_on(job.screen, None, &job.text, job.arriving, job.current);
+            (job.screen, place)
+        };
+        // Fades out, moves and fades in, as `run` does with a panel.
+        let moves = |answer: &mut Answer| {
+            let s = answer.shown.as_mut().unwrap();
+            let (screen, spot, room) = s.next.take().unwrap();
+            (s.screen, s.spot, s.room) = (screen, spot, room);
+            s.card.settle(&answer.text, spot.width, spot.light, screen.scale);
+        };
+        let mut answer = Answer::new(1, "One two three".into(), None, main);
+        let (screen, place) = look(&mut answer);
+        // It goes along before it was ever shown.
+        answer.follow(left);
+        answer.placed(screen, place);
+        assert!(answer.shown.is_none(), "a place on the display that was left is of no use");
+        let (screen, place) = look(&mut answer);
+        answer.placed(screen, place);
+        let shown = answer.shown.as_ref().unwrap();
+        assert!(shown.screen == left && shown.spot.x < 0);
+        answer.follow(left);
+        assert!(answer.job().is_none(), "the same display needs no look");
+        for screen in [above, main] {
+            answer.follow(screen);
+            let (at, place) = look(&mut answer);
+            assert!(answer.job().is_none(), "one look at a time");
+            answer.placed(at, place);
+            assert!(answer.job().is_none(), "it is on its way");
+            moves(&mut answer);
+            let s = answer.shown.as_ref().unwrap();
+            assert_eq!((s.screen, s.spot.y < 0), (screen, screen == above));
+            assert!(s.card.lines() == 1);
+            answer.update("One two three four".into(), Some(Duration::from_secs(8)));
+            assert!(answer.shown.as_ref().unwrap().screen == screen);
+        }
+    }
+
+    #[test]
+    fn each_display_uses_its_own_background_and_position() {
+        for (x, y, level) in [(-800, 0, 250), (0, -600, 12)] {
+            let screen = Screen { bounds: (x, y, x + 800, y + 600), scale: 1. };
+            let map = ScreenMap::new(&vec![level; 400 * 300 * 4], 400, 300).unwrap();
+            let place = place_on(screen, Some(&map), "The answer is 42.", false, None).unwrap();
+            assert_eq!(place.0.light, level == 12, "a light shape on a dark screen");
+            assert!(place.0.x >= x && place.0.y >= y + NOTCH);
+            assert_eq!(place_on(screen, Some(&map), "The answer is 42.", false, Some(place)), Some(place));
+        }
     }
 
     #[test]

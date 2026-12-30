@@ -36,6 +36,25 @@ const HOTKEY_LENS_ID: i32 = 0xBD03;
 const TIMER_ANIM_ID: usize = 1;
 const TIMER_KEEPALIVE_ID: usize = 2;
 const TIMER_POINTER_ID: usize = 3;
+const TIMER_HOLD_ID: usize = 4;
+static HELD_CHORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn chord_down(chord: u32, down: impl Fn(i32) -> bool) -> bool {
+    let mods = chord & 0xffff;
+    down((chord >> 16) as i32)
+        && (mods & MOD_CONTROL.0 == 0 || down(0x11))
+        && (mods & MOD_SHIFT.0 == 0 || down(0x10))
+        && (mods & MOD_ALT.0 == 0 || down(0x12))
+}
+
+#[test]
+fn releasing_any_required_key_finishes_a_hold() {
+    let chord = (0x20 << 16) | MOD_ALT.0 | MOD_SHIFT.0;
+    for released in [0x20, 0x12, 0x10] {
+        assert!(!chord_down(chord, |vk| vk != released));
+    }
+    assert!(chord_down(chord, |vk| vk != 0x11));
+}
 const TRAY_ICON_ID: u32 = 0xBD02;
 const WM_TRAY_ICON: u32 = WM_APP + 17;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
@@ -333,7 +352,26 @@ unsafe extern "system" fn notch_wnd_proc(
         WM_HOTKEY => {
             let id = wparam.0 as i32;
             if id == ACTIVE_KEY.load(Ordering::Acquire) {
-                toggle_mic(hwnd);
+                let hold = state_slot().lock().as_ref()
+                    .is_some_and(|st| st.shared.config.read().hotkeys.hold_to_talk);
+                if hold {
+                    // WM_HOTKEY carries the actual modifiers and VK. Only check
+                    // release while held, including when the notch is hidden.
+                    if HELD_CHORD.load(Ordering::Relaxed) == 0
+                        && unsafe { SetTimer(hwnd, TIMER_HOLD_ID, 16, None) } != 0
+                    {
+                        HELD_CHORD.store(lparam.0 as u32, Ordering::Relaxed);
+                        if let Some(st) = state_slot().lock().as_mut() {
+                            if !st.shared.voice.is_listening() {
+                                st.shared.voice.start_listening();
+                                st.shared.hub.send(kuhu_core::SteerEvent::prepare_session(""));
+                            }
+                            start_animation(hwnd, st);
+                        }
+                    }
+                } else {
+                    toggle_mic(hwnd);
+                }
             } else if id == HOTKEY_LENS_ID {
                 trigger_lens_point(hwnd);
             }
@@ -471,7 +509,18 @@ unsafe extern "system" fn notch_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_ANIM_ID {
+            if wparam.0 == TIMER_HOLD_ID {
+                let chord = HELD_CHORD.load(Ordering::Relaxed);
+                if chord != 0 && !chord_down(chord, |vk| unsafe { GetAsyncKeyState(vk) < 0 }) {
+                    HELD_CHORD.store(0, Ordering::Relaxed);
+                    let _ = unsafe { KillTimer(hwnd, TIMER_HOLD_ID) };
+                    if let Some(st) = state_slot().lock().as_mut() {
+                        st.shared.voice.finish_listening();
+                        st.mic_until = None;
+                        start_animation(hwnd, st);
+                    }
+                }
+            } else if wparam.0 == TIMER_ANIM_ID {
                 tick_notch_animation(hwnd);
             } else if wparam.0 == TIMER_POINTER_ID {
                 check_pointer(hwnd);
@@ -591,13 +640,24 @@ pub(super) fn escape_down() -> bool {
     unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 }
 }
 
-pub(super) fn present(hwnd: Window, frame: &Pixmap, scale: f32, lift: f32) {
+pub(super) fn present(hwnd: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: bool) {
     let x = (unsafe { GetSystemMetrics(SM_CXSCREEN) } - frame.width() as i32) / 2;
     let gap = (FLOATING_GAP * scale * lift).round() as i32;
-    present_layered(hwnd, x, gap, frame, lift);
+    present_layered(hwnd, x, gap, frame, lift, bottom);
 }
 
-fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, lift: f32) {
+fn bottom_y(top: i32, bottom: i32, height: i32, gap: i32) -> i32 {
+    (bottom - height - gap).max(top)
+}
+
+#[test]
+fn bottom_panel_expands_upward_on_offset_displays() {
+    assert_eq!(bottom_y(0, 1040, 32, 10), 998);
+    assert_eq!(bottom_y(-1080, -40, 300, 20), -360);
+    assert_eq!(bottom_y(100, 400, 340, 10), 100);
+}
+
+fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, lift: f32, bottom: bool) {
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     let (screen_x, screen_y) = DISPLAY.get()
@@ -635,18 +695,22 @@ fn present_layered(hwnd: HWND, screen_x: i32, screen_y: i32, pixmap: &Pixmap, li
         }
         let old = SelectObject(mem_dc, hbmp);
         let mut dst_pt = POINT { x: screen_x, y: screen_y };
-        // Only floating panels need to clear a top-docked taskbar.
-        if lift > 0. {
+        // Use the chosen display's work area, including taskbars and negative origins.
+        if bottom || lift > 0. {
             use windows::Win32::Graphics::Gdi::{
                 GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
             };
-            let monitor = MonitorFromPoint(dst_pt, MONITOR_DEFAULTTONEAREST);
+            let monitor = MonitorFromPoint(POINT { x: screen_x + w / 2, y: screen_y }, MONITOR_DEFAULTTONEAREST);
             let mut info = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
             if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                dst_pt.y += ((info.rcWork.top - info.rcMonitor.top) as f32 * lift).round() as i32;
+                if bottom {
+                    dst_pt.y = bottom_y(info.rcWork.top, info.rcWork.bottom, h, screen_y - info.rcMonitor.top);
+                } else {
+                    dst_pt.y += ((info.rcWork.top - info.rcMonitor.top) as f32 * lift).round() as i32;
+                }
             }
         }
         let size = SIZE { cx: w, cy: h };

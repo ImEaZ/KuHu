@@ -184,6 +184,9 @@ fn default_lens_hotkey() -> String {
 pub struct HotkeyConfig {
     /// Default: "Alt+Shift+Space" (non-conflicting with Handy's Alt+Space & Ctrl+Shift+Space)
     pub toggle_notch: String,
+    /// On Windows, finish the utterance when the shortcut is released.
+    #[serde(default)]
+    pub hold_to_talk: bool,
     /// Emergency stop key (always Escape during active execution)
     pub emergency_stop: String,
     /// Hold-to-select KuHu Lens visual selection hotkey (default: "Alt+Shift+L")
@@ -194,6 +197,7 @@ pub struct HotkeyConfig {
 impl Default for HotkeyConfig {
     fn default() -> Self {
         Self {
+            hold_to_talk: false,
             toggle_notch: "Alt+Shift+Space".to_string(),
             emergency_stop: "Escape".to_string(),
             dive_lens: default_lens_hotkey(),
@@ -271,6 +275,9 @@ pub struct VoiceConfig {
     /// Auto-start always-on mic on app launch (pressing Alt+Shift+Space always toggles always-on mic ON/OFF)
     #[serde(default = "default_false")]
     pub always_listening: bool,
+    /// Keep local recognition in command-only standby when normal listening is off.
+    #[serde(default)]
+    pub wake_on_hey_dive: bool,
     /// Preferred microphone device name (`None` = system default input device)
     #[serde(default)]
     pub input_device: Option<String>,
@@ -371,6 +378,7 @@ impl Default for VoiceConfig {
         Self {
             enabled: true,
             always_listening: false,
+            wake_on_hey_dive: false,
             input_device: None,
             raw_microphone: false,
             transcribe_dll_path,
@@ -725,9 +733,15 @@ pub struct AppConfig {
     /// Show a rounded panel with a gap below the top of the usable display.
     #[serde(default)]
     pub floating_notch: bool,
+    /// Keep the rounded panel above the bottom of the usable display.
+    #[serde(default)]
+    pub bottom_notch: bool,
     /// Keep the notch off screen. Shortcuts, the tray icon and Esc keep working.
     #[serde(default)]
     pub hide_notch: bool,
+    /// Resolve pointing questions against the window under the physical cursor.
+    #[serde(default = "default_true")]
+    pub pointer_context: bool,
     /// Write replies on a blank part of the screen instead of in the notch, and mark what they are about.
     /// It has a new name in the file, because older versions saved `false` there without being asked.
     #[serde(default = "default_answers_on_screen", rename = "write_answers_on_screen")]
@@ -794,7 +808,9 @@ impl Default for AppConfig {
             network_health_monitoring: true,
             notch_mode: NotchMode::Compact,
             floating_notch: false,
+            bottom_notch: false,
             hide_notch: false,
+            pointer_context: true,
             answers_on_screen: default_answers_on_screen(),
             close_to_tray: true,
             launch_at_startup: false,
@@ -1232,11 +1248,13 @@ mod tests {
         assert_eq!(cfg.provider, ProviderKind::Antigravity);
         assert_eq!(cfg.model, "gemini-helium");
         assert_eq!(cfg.reasoning_effort, ReasoningEffort::Low);
+        assert!(!cfg.hotkeys.hold_to_talk);
         assert_eq!(cfg.hotkeys.toggle_notch, "Alt+Shift+Space");
         assert_eq!(cfg.hotkeys.dive_lens, "Alt+Shift+L");
         assert_eq!(cfg.voice.steer_word_stride, 3);
         assert!(cfg.voice.contextual_correction);
         assert!(!cfg.voice.speaker_filter_enabled);
+        assert!(!cfg.voice.wake_on_hey_dive);
         assert_eq!(cfg.voice.feedback_mode, VoiceFeedbackMode::Silent);
         assert!(cfg.streaming_execution);
         assert_eq!(cfg.pointer_independent_mode, cfg!(windows));
@@ -1297,6 +1315,7 @@ mod tests {
         // while hide_notch and launch_at_startup default to false.
         let mut old = serde_json::to_value(AppConfig::default()).unwrap();
         let fields = old.as_object_mut().unwrap();
+        assert!(fields.remove("bottom_notch").is_some());
         assert!(fields.remove("floating_notch").is_some());
         assert!(fields.remove("hide_notch").is_some());
         assert!(fields.remove("write_answers_on_screen").is_some());
@@ -1305,17 +1324,20 @@ mod tests {
         assert!(fields.remove("launch_at_startup").is_some());
         let mut cfg: AppConfig = serde_json::from_value(old).unwrap();
         assert!(!cfg.floating_notch);
+        assert!(!cfg.bottom_notch);
         assert!(!cfg.hide_notch);
         assert_eq!(cfg.answers_on_screen, cfg!(windows), "what an older version saved doesn't count");
         assert!(cfg.close_to_tray);
         assert!(!cfg.launch_at_startup);
         assert_eq!(cfg.voice.idle_unload_secs, 300);
 
+        cfg.bottom_notch = true;
         cfg.floating_notch = true;
         cfg.hide_notch = true;
         cfg.close_to_tray = false;
         let cfg: AppConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
         assert!(cfg.floating_notch);
+        assert!(cfg.bottom_notch);
         assert!(cfg.hide_notch);
         assert!(!cfg.close_to_tray, "the two settings are independent");
     }

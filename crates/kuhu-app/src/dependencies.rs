@@ -199,10 +199,25 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<kuhu_core::U
     if !logout && signed_in(kind, &path, id).await == Some(true) {
         return Ok(format!("{} is signed in.", kind.short_name()));
     }
-    let args = auth_args(kind, logout)?;
+    let mut args = auth_args(kind, logout)?;
+    // A stale OpenCode background service can stall the integration picker.
+    // Older CLIs lack --standalone, so only use it when advertised.
+    if *kind == ProviderKind::OpenCode && !logout && opencode_standalone(&path).await {
+        args.push("--standalone");
+    }
     // The vendor owns the interactive OAuth browser/device flow. Never put
     // tokens in the UI, command line, trace, or the parent process environment.
-    let mut window = tokio::spawn(account_window(path.clone(), args, account_env(kind, id)?));
+    let env = account_env(kind, id)?;
+    #[cfg(windows)]
+    let opencode = *kind == ProviderKind::OpenCode;
+    let login_path = path.clone();
+    let mut window = tokio::spawn(async move {
+        #[cfg(windows)]
+        if opencode {
+            return tokio::task::spawn_blocking(move || opencode_console(login_path, args, env)).await?;
+        }
+        account_window(login_path, args, env).await
+    });
     // OAuth may have completed while the CLI is still waiting for its terminal to close.
     let exit = loop {
         tokio::select! {
@@ -228,6 +243,9 @@ pub async fn setup(kind: &ProviderKind, installed: bool, id: Option<kuhu_core::U
 fn unfinished(kind: &ProviderKind, logout: bool, exit: Option<i32>) -> String {
     let (name, action) = (kind.short_name(), if logout { "sign-out" } else { "sign-in" });
     match exit {
+        Some(code) if code != 0 && *kind == ProviderKind::OpenCode && !logout => {
+            format!("OpenCode sign-in failed (exit code {code}). Run opencode auth login in an interactive terminal, choose an integration, then refresh models here.")
+        }
         Some(code) if code != 0 => {
             let look = if cfg!(target_os = "macos") { " The Terminal window shows why." } else { "" };
             format!("{name} {action} failed (exit code {code}).{look} Fix that, then try again.")
@@ -235,6 +253,84 @@ fn unfinished(kind: &ProviderKind, logout: bool, exit: Option<i32>) -> String {
         Some(_) => format!("The {name} window closed, but the {action} did not go through. Try again."),
         None => format!("{name} {action} timed out. Try again."),
     }
+}
+
+fn advertises_standalone(help: &[u8]) -> bool {
+    String::from_utf8_lossy(help).split_whitespace().any(|arg| arg == "--standalone")
+}
+
+async fn opencode_standalone(path: &std::path::Path) -> bool {
+    let mut cmd = kuhu_providers::discovery::spawn_cli_command(path, &["auth", "login", "--help"]);
+    cmd.current_dir(std::env::temp_dir()).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    match tokio::time::timeout(std::time::Duration::from_secs(3), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => advertises_standalone(&out.stdout) || advertises_standalone(&out.stderr),
+        _ => false,
+    }
+}
+
+#[test]
+fn standalone_login_requires_an_advertised_flag() {
+    assert!(advertises_standalone(b"  --standalone    Run with a private server"));
+    assert!(!advertises_standalone(b"--standalone-test"));
+    assert!(!advertises_standalone(b"login [provider]"));
+}
+
+/// A GUI parent can supply null or redirected standard handles even with
+/// CREATE_NEW_CONSOLE. Leave STARTF_USESTDHANDLES unset so Windows creates
+/// all three console handles. OpenCode's integration picker requires a TTY.
+#[cfg(windows)]
+fn opencode_console(
+    path: std::path::PathBuf, args: Vec<&'static str>, mut env: std::collections::HashMap<String, String>,
+) -> Result<Option<i32>> {
+    use std::os::windows::{ffi::OsStrExt, io::{FromRawHandle, OwnedHandle}};
+    use windows::{core::{PCWSTR, PWSTR}, Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*}};
+    ensure!(matches!(args.as_slice(), ["auth", "login" | "logout"] | ["auth", "login", "--standalone"]), "Invalid OpenCode command");
+    // Fixed shell script for npm .cmd launchers. Expand the quoted path once.
+    env.retain(|name, _| !name.eq_ignore_ascii_case("KUHU_AUTH_CLI"));
+    env.insert("KUHU_AUTH_CLI".into(), path.into_os_string().into_string().map_err(|_| anyhow::anyhow!("Invalid CLI path"))?);
+    let mut vars: Vec<_> = env.into_iter().collect();
+    vars.sort_by_cached_key(|(name, _)| name.to_uppercase());
+    let mut block = Vec::new();
+    for (key, value) in vars {
+        block.extend(format!("{key}={value}\0").encode_utf16());
+    }
+    block.push(0);
+    let cwd: Vec<_> = std::env::temp_dir().as_os_str().encode_wide().chain([0]).collect();
+    let mut line: Vec<_> = format!("cmd.exe /D /V:OFF /S /C \"\"%KUHU_AUTH_CLI%\" {}\"\0", args.join(" "))
+        .encode_utf16().collect();
+    let startup = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut info = PROCESS_INFORMATION::default();
+    // Buffers remain live through CreateProcessW. Own both returned handles immediately.
+    unsafe {
+        let shell = std::env::var_os("SystemRoot").context("Windows directory unavailable")?;
+        let exe = std::path::PathBuf::from(shell).join(r"System32\cmd.exe");
+        let exe: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+        CreateProcessW(PCWSTR(exe.as_ptr()), PWSTR(line.as_mut_ptr()), None, None, false,
+            CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT, Some(block.as_ptr().cast()),
+            PCWSTR(cwd.as_ptr()), &startup, &mut info).context("Could not open OpenCode console")?;
+        let _process = OwnedHandle::from_raw_handle(info.hProcess.0);
+        let _thread = OwnedHandle::from_raw_handle(info.hThread.0);
+        ensure!(WaitForSingleObject(info.hProcess, INFINITE) == WAIT_OBJECT_0, "OpenCode console wait failed");
+        let mut code = 0;
+        GetExitCodeProcess(info.hProcess, &mut code)?;
+        Ok(Some(code as i32))
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "opens a new Windows console for a local terminal probe"]
+fn opencode_picker_gets_interactive_handles() {
+    let dir = std::env::temp_dir().join(format!("KuHu & auth probe {}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let script = dir.join("probe.cmd");
+    std::fs::write(&script, r#"@powershell.exe -NoProfile -Command "if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected -or [Console]::IsErrorRedirected) {exit 1} else {exit 42}""#).unwrap();
+    let result = opencode_console(script.clone(), vec!["auth", "login", "--standalone"], std::env::vars().collect());
+    std::fs::remove_file(script).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert_eq!(result.unwrap(), Some(42));
 }
 
 /// Runs the vendor's command in its own console and returns its exit code.
@@ -408,6 +504,7 @@ fn outdated_cli_is_never_asked_to_sign_in() {
 
 #[test]
 fn unfinished_sign_in_says_what_failed() {
+    assert!(unfinished(&ProviderKind::OpenCode, false, Some(1)).contains("opencode auth login"));
     let failed = unfinished(&ProviderKind::Antigravity, false, Some(2));
     assert!(failed.starts_with("Antigravity sign-in failed (exit code 2)."), "{failed}");
     assert!(unfinished(&ProviderKind::Codex, true, Some(0)).contains("sign-out did not go through"));

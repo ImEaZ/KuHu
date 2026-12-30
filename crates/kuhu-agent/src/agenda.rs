@@ -234,10 +234,25 @@ pub(crate) fn unfinished_request(s: &str) -> bool {
         return true;
     }
     let text = clean(s);
-    ["draw a", "draw an", "draw the", "draw me a", "draw me an", "draw me the",
-        "sketch me a", "paint me a", "make me a", "create me a", "paint a", "sketch a", "open the",
-     "find the", "search for", "show me where", "make a", "create a", "like a"]
-        .iter().any(|tail| text == *tail || text.ends_with(&format!(" {tail}")))
+    // Natural speech hesitation at the end ("...architecture of, uh") means the user paused
+    // mid-clause for a breath — keep the next utterance attached instead of dropping the goal!
+    let ends_with_filler = ["uh", "um", "erm", "er"]
+        .iter()
+        .any(|f| text == *f || text.ends_with(&format!(" {f}")));
+    if ends_with_filler {
+        return true;
+    }
+    let stripped = text
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .trim();
+    [
+        "draw a", "draw an", "draw the", "draw me a", "draw me an", "draw me the",
+        "sketch me a", "paint me a", "make me a", "create me a", "paint a", "sketch a",
+        "open the", "find the", "search for", "show me where", "make a", "create a", "like a",
+        "architecture of", "diagram of", "picture of", "drawing of", "video of", "summary of",
+    ]
+    .iter()
+    .any(|tail| stripped == *tail || stripped.ends_with(&format!(" {tail}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1432,4 +1447,20 @@ fn second_scroll_replaces_a_planning_turn_but_not_its_own_partial() {
     assert!(route(&second, &end).is_none());
     assert!(crate::local::is_scroll_command("No, scroll down."));
     assert!(!crate::local::is_scroll_command("No, don't scroll down."));
+}
+
+#[test]
+fn hesitation_breath_pause_keeps_continuation_attached_to_active_goal() {
+    use kuhu_core::SteerEvent;
+    let active = SteerEvent::voice_final(
+        "Open Excalidraw and draw the architecture of, uh",
+        9,
+    )
+    .in_session(42)
+    .in_utterance(1);
+    let cont = SteerEvent::voice_final("uh, transformer model of AI.", 5)
+        .in_session(42)
+        .in_utterance(2);
+    assert!(unfinished_request(&active.text));
+    assert!(route(&active, &cont).is_none());
 }

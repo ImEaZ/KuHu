@@ -86,11 +86,19 @@ def frame(*_):
     mon = display.get_primary_monitor() if notch else display.get_monitor_at_point(x, y)
     mon = mon or display.get_monitor(0)
     r = mon.get_geometry()
+    bottom = notch and x == 1
     if layer:
         layer.set_monitor(win, mon)
         if not notch:
             layer.set_margin(win, layer.Edge.LEFT, x - r.x)
-        layer.set_margin(win, layer.Edge.TOP, y if notch else y - r.y)
+        if notch:
+            layer.set_anchor(win, layer.Edge.TOP, not bottom)
+            layer.set_anchor(win, layer.Edge.BOTTOM, bottom)
+            layer.set_margin(win, layer.Edge.BOTTOM, y if bottom else 0)
+        layer.set_margin(win, layer.Edge.TOP, (0 if bottom else y) if notch else y - r.y)
+    elif bottom:
+        work = mon.get_workarea()
+        win.move(r.x + (r.width - w) // 2, max(work.y, work.y + work.height - h - y))
     else:
         win.move(r.x + (r.width - w) // 2 if notch else x, r.y + y if notch else y)
     win.set_size_request(w, h)

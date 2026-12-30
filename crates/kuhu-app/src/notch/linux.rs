@@ -189,10 +189,11 @@ pub(super) fn hide(_: Window) {
         p.set_visible(false)
     }
 }
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: bool) {
     if let Some(p) = PANEL.get() {
         let gap = (FLOATING_GAP * scale * lift).round() as i32;
-        p.present(0, gap, frame, 1.0)
+        // Horizontal placement is always centered. The first field selects the edge.
+        p.present(i32::from(bottom), gap, frame, 1.0)
     }
 }
 fn parse_hotkey(spec: &str) -> Result<Shortcut> {

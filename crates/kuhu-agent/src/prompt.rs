@@ -230,15 +230,30 @@ pub const ON_SCREEN_ANSWERS: &str = r#"
 - LENGTH: any other `done` text is written over the user's screen, so use as few words as possible. For a question: just the answer, usually under 20 words. Explain in at most two short sentences. Do not repeat the question, describe your steps, add background nobody asked for, offer more help or use markdown. Write more only when the user asks for detail, a list or steps, or when a short answer would mislead. Always say so if something failed or is unfinished.
 - POINT: when the answer is about something visible on their screen (the video with the most views, the button to press, the line with the error), mark it too, so they see what you mean: {"steps":[{"tool":"annotate_screen","args":{"id":"e18","label":"1.2M views"}},{"tool":"done","args":{"summary":"The Little Dragon, 1.2M views"}}]}. Use its UIA id or name, or else img_rect from a screenshot you already have. A box circles a control; use underline for a line of text, check or cross for what is right or wrong, and an arrow to show what goes where. At most 3 marks, each with a label of a few words in the user's language. Mark nothing for general knowledge, small talk or things that are not visible. Never take a screenshot only to mark something, and never click to point."#;
 
+fn desktop_rules() -> &'static str {
+    if cfg!(windows) {
+        r#"
+You control the desktop through JSON steps. For a missing app, try open_app first. If launch fails, use hotkey {"keys":"win"}, type_text with the app name, inspect Start results and click the matching app. Verify the foreground window. Never run arbitrary commands or launch an uncertain match."#
+    } else if cfg!(target_os = "macos") { MAC_RULES } else { "" }
+}
+
+#[cfg(windows)]
+#[test]
+fn both_planners_know_start_search() {
+    for prompt in [core_system_prompt(), system_prompt()] {
+        assert!(prompt.contains(r#"hotkey {"keys":"win"}"#));
+    }
+}
+
 pub fn system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else { "" });
+    static TEXT: LazyLock<String> = LazyLock::new(|| localized(SYSTEM_PROMPT, SYSTEM_ON_MAC) + desktop_rules());
     &TEXT
 }
 
 /// Compact ~420-token Core Action Kernel (Dive 5 Phase D5.0) — byte-identical prefix for fast TTFT
 /// and prompt-cache reuse across all platforms (Windows, macOS, Linux).
 pub fn core_system_prompt() -> &'static str {
-    static TEXT: LazyLock<String> = LazyLock::new(|| localized(CORE_KERNEL, SYSTEM_ON_MAC) + if cfg!(target_os = "macos") { MAC_RULES } else if cfg!(windows) { GUIDE } else { "" });
+    static TEXT: LazyLock<String> = LazyLock::new(|| localized(CORE_KERNEL, SYSTEM_ON_MAC) + desktop_rules() + if cfg!(windows) { GUIDE } else { "" });
     &TEXT
 }
 

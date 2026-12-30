@@ -69,8 +69,8 @@ impl Drop for Panel {
         let _ = c.wait();
     }
 }
-pub(crate) fn main_scale() -> f32 {
-    1.0
+pub(crate) fn caption_screen_at(x: i32, y: i32) -> Option<crate::caption::Screen> {
+    Some(crate::caption::Screen { bounds: monitor_at(x, y)?, scale: 1. })
 }
 pub(crate) fn scale_at(_x: i32, _y: i32) -> f32 {
     1.0

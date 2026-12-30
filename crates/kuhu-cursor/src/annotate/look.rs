@@ -56,9 +56,6 @@ fn capture(area: Area, step: i32) -> Option<(Vec<u8>, usize, usize)> {
     if cols < 4 || rows < 4 {
         return None;
     }
-    #[cfg(windows)]
-    let shot = crate::screenshot::capture_scaled_bgra(None, x, y, w, h, cols, rows);
-    #[cfg(not(windows))]
     let shot = crate::screenshot::capture_without(Some(super::TITLE), (x, y, w, h), cols, rows);
     Some((shot.ok()?, cols as usize, rows as usize))
 }

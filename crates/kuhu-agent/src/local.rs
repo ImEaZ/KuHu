@@ -115,8 +115,13 @@ fn known_site_url(name: &str) -> Option<&'static str> {
         "gemini" => Some("https://gemini.google.com/"),
         "github" | "git hub" => Some("https://github.com/"),
         "google" => Some("https://www.google.com/"),
-        "excalidraw" | "xcalidraw" | "xkly draw" | "x carry draw" | "x-carry draw"
-        | "excaliber draw" | "excalibur draw" => Some("https://excalidraw.com/"),
+        "excalidraw" | "xcalidraw" | "xcalydraw" | "xkly draw" | "x carry draw" | "x-carry draw"
+        | "excaliber draw" | "excalibur draw" | "excalibur" | "excaliber" => {
+            Some("https://excalidraw.com/")
+        }
+        "2048" | "2048 game" | "twenty forty eight" | "twenty forty eight game" => {
+            Some("https://play2048.co/")
+        }
         "figma" => Some("https://www.figma.com/"),
         "krea" | "krea ai" => Some("https://www.krea.ai/"),
         "reddit" => Some("https://www.reddit.com/"),
@@ -409,9 +414,12 @@ pub fn launch_with_catalog_state(
         "gemini" => Some(("open_url", json!({"url":"https://gemini.google.com/"}))),
         "github" => Some(("open_url", json!({"url":"https://github.com/"}))),
         "google" => Some(("open_url", json!({"url":"https://www.google.com/"}))),
-        "excalidraw" | "xcalidraw" | "xkly draw" | "x carry draw" | "x-carry draw"
-        | "excaliber draw" | "excalibur draw" => {
+        "excalidraw" | "xcalidraw" | "xcalydraw" | "xkly draw" | "x carry draw" | "x-carry draw"
+        | "excaliber draw" | "excalibur draw" | "excalibur" | "excaliber" => {
             Some(("open_url", json!({"url":"https://excalidraw.com/"})))
+        }
+        "2048" | "2048 game" | "twenty forty eight" | "twenty forty eight game" => {
+            Some(("open_url", json!({"url":"https://play2048.co/"})))
         }
         "figma" => Some(("open_url", json!({"url":"https://www.figma.com/"}))),
         "krea" | "krea ai" => Some(("open_url", json!({"url":"https://www.krea.ai/"}))),
@@ -1566,6 +1574,12 @@ mod tests {
         assert_eq!(x_final.args["url"], "https://x.com/");
         let xcali = early_launch(&final_ev("go to xcalidraw"), None).unwrap();
         assert_eq!(xcali.args["url"], "https://excalidraw.com/");
+        let xcaly = early_launch(&final_ev("Open Xcalydraw"), None).unwrap();
+        assert_eq!(xcaly.args["url"], "https://excalidraw.com/");
+        let excal = early_launch(&final_ev("Open Excalibur"), None).unwrap();
+        assert_eq!(excal.args["url"], "https://excalidraw.com/");
+        let g2048 = early_launch(&final_ev("Open 2048 game"), None).unwrap();
+        assert_eq!(g2048.args["url"], "https://play2048.co/");
         // Finalized bare well-known site ("LinkedIn.") fast-switches locally in <50ms!
         let bare_li = early_launch(&final_ev("LinkedIn."), None).unwrap();
         assert_eq!(bare_li.tool, "switch_tab");

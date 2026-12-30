@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetMonitorInfoW,
     MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
@@ -98,9 +98,8 @@ impl Panel {
         let _ = unsafe { SetWindowPos(self.hwnd, None, x, y, 0, 0, flags) };
     }
 
-    /// Like `present`, but with the position in points.
-    pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, _scale: f32, opacity: f32) {
-        let scale = main_scale();
+    /// Like `present`, but with the position in points. `scale` is how many pixels make one.
+    pub fn present_scaled(&self, x: i32, y: i32, pixmap: &Pixmap, scale: f32, opacity: f32) {
         let pixels = |points: i32| (points as f32 * scale).round() as i32;
         self.present(pixels(x), pixels(y), pixmap, opacity);
     }
@@ -147,11 +146,6 @@ pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     })
 }
 
-/// Pixels per point on the main display, which always starts at (0, 0).
-pub(crate) fn main_scale() -> f32 {
-    scale_at(0, 0)
-}
-
 /// How many screen units make a point on the display nearest to a place.
 pub(crate) fn scale_at(x: i32, y: i32) -> f32 {
     let (mut across, mut down) = (96, 96);
@@ -162,17 +156,15 @@ pub(crate) fn scale_at(x: i32, y: i32) -> f32 {
     (across as f32 / 96.).max(1.)
 }
 
-/// `(left, top, right, bottom)` of the main display in points, without the taskbar.
-pub(crate) fn main_work_area() -> Option<(i32, i32, i32, i32)> {
+/// The display nearest to a place, without its taskbar.
+pub(crate) fn caption_screen_at(x: i32, y: i32) -> Option<crate::caption::Screen> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    let scale = main_scale();
+    let scale = scale_at(x, y);
     let points = |pixels: i32| (pixels as f32 / scale) as i32;
-    unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), &mut info) }
-        .as_bool()
-        .then(|| {
-            let r = info.rcWork;
-            (points(r.left), points(r.top), points(r.right), points(r.bottom))
-        })
+    unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info) }.as_bool().then(|| {
+        let r = info.rcWork;
+        crate::caption::Screen { bounds: (points(r.left), points(r.top), points(r.right), points(r.bottom)), scale }
+    })
 }
 
 pub(crate) fn escape_down() -> bool {

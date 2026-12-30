@@ -6,6 +6,8 @@ mod art;
 mod confirm;
 mod connect;
 mod install;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod tts;
 mod companion;
 mod instance;
 mod mcp;
@@ -435,7 +437,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
         kuhu_cursor::screenshot::request_screen_recording();
     }
     let cfg = Arc::new(RwLock::new(AppConfig::load()));
-    let hub = SteeringHub::new();
+    let pointer_config = Arc::clone(&cfg);
+    let hub = SteeringHub::new().with_point_reader(move |text| {
+        if !kuhu_core::steer::pointing_question(text) || !pointer_config.try_read()?.pointer_context {
+            return None;
+        }
+        kuhu_cursor::lens::user_pointer()
+    });
     let traces = TraceStore::new();
     let uia = UiaEngine::start()?;
     let apps = AppCatalog::new_indexed();
@@ -596,6 +604,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
     let settings = Arc::clone(&cfg);
     let new_session_signal = Arc::new(AtomicBool::new(false));
     let new_session_bg = Arc::clone(&new_session_signal);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let speaker = tts::Speaker::start(&rt, voice.clone());
     rt.spawn(async move {
         let mut active_session: Option<kuhu_agent::AgentRunOutcome> = None;
         loop {
@@ -603,6 +613,7 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 #[cfg(target_os = "linux")]
                 Ok(ev) if ev.queued_epoch.is_some_and(|epoch| epoch != runner.hub.cancel_epoch()) => continue,
                 Ok(ev) if ev.signal == SteerSignal::PrepareSession => {
+                    notch::wake();
                     if !runner.status().running {
                         let prep_runner = runner.clone();
                         let prep_cfg = settings.read().clone();
@@ -618,6 +629,8 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
                 _ => continue,
             };
             if runner.status().running { continue; }
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            speaker.stop();
             #[cfg(target_os = "linux")]
             {
                 let enabled = settings.read().jev_voice_filter;
@@ -632,6 +645,13 @@ fn run_gui(rt: tokio::runtime::Runtime, start_in_background: bool) -> Result<()>
             let config = settings.read().clone();
             match runner.run_with_events(ev, config, None, active_session.as_ref(), &mut events).await {
                 Ok(outcome) => {
+                    #[cfg(all(windows, target_arch = "x86_64"))]
+                    {
+                        let live = runner.status();
+                        if live.output_updated_at.is_some() && !live.output_quiet {
+                            speaker.read(&live.output_text);
+                        }
+                    }
                     active_session = Some(outcome);
                     notch::wake();
                 }

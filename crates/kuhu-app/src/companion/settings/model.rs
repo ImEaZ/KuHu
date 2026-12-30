@@ -12,6 +12,12 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
     actions = actions.child(Button::new("Save").variant(ButtonVariant::Contrast)
         .control_size(ControlSize::Large)
         .on_press(|s: &mut CompanionState| {
+            if cfg!(target_os = "macos") && s.settings_page == 2 && !s.recording_hotkey
+                && s.hotkey_edit.text != s.cfg_snapshot.hotkeys.toggle_notch
+            {
+                s.apply_typed_hotkey();
+                return;
+            }
             s.commit_config(true);
             if s.toast.is_none() {
                 s.toast = Some("Saved settings".into());
@@ -24,13 +30,19 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
 
     let mut tabs = row().key("settings-section").w_full().flex_wrap().gap(if stack { 2. } else { 10. })
         .border_sides([0., 0., 1., 0.], border_subtle());
-    for (idx, label) in ["Model", "Voice", "Controls", "Providers", "Updates"].into_iter().enumerate() {
+    for (idx, label) in ["Model", "Voice", "Controls", "Providers", "Updates"].into_iter()
+        .chain(cfg!(target_os = "macos").then_some("Permissions")).enumerate()
+    {
         let active = s.settings_page == idx;
         tabs = tabs.child(row().key(format!("settings-page-{idx}")).role("button").label(label)
             .px(if stack { 7. } else { 10. }).h(39.).center()
             .hover(text_primary().alpha(0.045))
             .border_sides([0., 0., 2., 0.], if active { accent() } else { Color::TRANSPARENT })
-            .on_press(move |s: &mut CompanionState| s.settings_page = idx)
+            .on_press(move |s: &mut CompanionState| {
+                s.settings_page = idx;
+                #[cfg(target_os = "macos")]
+                if idx == 5 && s.deps.is_some() { s.permissions = super::permissions::Permissions::check(); }
+            })
             .child(text(label).font(inter_style(if stack { 12.5 } else { 14. }, if active { 560. } else { 450. }))
                 .color(if active { accent() } else { text_muted() })));
     }
@@ -58,6 +70,8 @@ pub(crate) fn build_models_pane(s: &CompanionState, k: &Kit, stack: bool) -> El 
                         .on_press(|s: &mut CompanionState| if crate::updates::ready() {s.restart_for_update()} else {s.check_updates()})
                         .build(k).key("check-updates"))))
             }
+            #[cfg(target_os = "macos")]
+            5 => super::permissions::permission_settings(s, k, stack),
             _ => model_settings(s, k, stack, &mut overlays),
         };
     let body = col().key(format!("settings-content-{}", s.settings_page)).w_full()

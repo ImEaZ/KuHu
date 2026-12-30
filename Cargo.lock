@@ -1313,6 +1313,7 @@ name = "kuhu-voice"
 version = "5.0.0"
 dependencies = [
  "anyhow",
+ "block2",
  "coreaudio-rs",
  "cpal",
  "kuhu-core",

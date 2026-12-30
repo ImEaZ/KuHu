@@ -1,11 +1,13 @@
 //! Microphone input with the sound this Mac is playing removed, using Apple's voice processing.
 use crate::resampler::Resampler16k;
 use anyhow::{Context, Result};
+use block2::RcBlock;
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
 use coreaudio::audio_unit::macos_helpers::{get_default_device_id, get_device_id_from_name};
 use coreaudio::audio_unit::render_callback::{self, data};
 use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
-use objc2::runtime::AnyObject;
+use coreaudio::sys;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use std::sync::mpsc;
 
@@ -118,11 +120,56 @@ unsafe extern "C" {
     static AVMediaTypeAudio: *const AnyObject;
 }
 
-/// Setting up a microphone without this makes macOS ask for it.
-pub(crate) fn microphone_allowed() -> bool {
+/// Whether macOS allows the microphone, or `None` before it has asked.
+pub fn microphone_access() -> Option<bool> {
+    const NOT_DETERMINED: isize = 0;
     const AUTHORIZED: isize = 3;
     let status: isize = unsafe { msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeAudio] };
-    status == AUTHORIZED
+    (status != NOT_DETERMINED).then_some(status == AUTHORIZED)
+}
+
+/// Setting up a microphone without this makes macOS ask for it.
+pub(crate) fn microphone_allowed() -> bool {
+    microphone_access() == Some(true)
+}
+
+/// Asks for the microphone if macOS has not asked yet, and waits for the answer. Opening the
+/// microphone asks too, but then `microphone_access` keeps saying `None` until the app restarts.
+pub(crate) fn ask_for_microphone() {
+    if microphone_access().is_some() || !explains_microphone() {
+        return;
+    }
+    let (tx, answered) = mpsc::channel();
+    let done = RcBlock::new(move |_allowed: Bool| {
+        let _ = tx.send(());
+    });
+    unsafe {
+        let _: () = msg_send![class!(AVCaptureDevice), requestAccessForMediaType: AVMediaTypeAudio, completionHandler: &*done];
+    }
+    let _ = answered.recv();
+}
+
+/// AVFoundation may only ask for an app that says why. The bare binary doesn't, so there opening
+/// the microphone asks on behalf of the terminal.
+fn explains_microphone() -> bool {
+    unsafe {
+        let key: *const AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSMicrophoneUsageDescription".as_ptr()];
+        let bundle: *const AnyObject = msg_send![class!(NSBundle), mainBundle];
+        let reason: *const AnyObject = msg_send![bundle, objectForInfoDictionaryKey: key];
+        !reason.is_null()
+    }
+}
+
+/// Whether an audio device records sound. Unlike opening it, this never makes macOS ask for access.
+pub(crate) fn has_input(device: sys::AudioDeviceID) -> bool {
+    let streams = sys::AudioObjectPropertyAddress {
+        mSelector: sys::kAudioDevicePropertyStreams,
+        mScope: sys::kAudioObjectPropertyScopeInput,
+        mElement: sys::kAudioObjectPropertyElementMaster,
+    };
+    let mut size = 0u32;
+    let status = unsafe { sys::AudioObjectGetPropertyDataSize(device, &streams, 0, std::ptr::null(), &mut size) };
+    status == 0 && size > 0
 }
 
 /// Opens the macOS menu with Voice Isolation, which only the user can choose.

@@ -486,7 +486,7 @@ fn has_actionable_starter(words: &[String]) -> bool {
 
 pub fn has_actionable_text(raw: &str) -> bool {
     let words: Vec<String> = raw.split_whitespace().map(|s| s.to_string()).collect();
-    has_actionable_content(&words)
+    has_actionable_content(&words) || kuhu_core::steer::pointing_question(raw)
 }
 
 /// Classifies an utterance or partial transcript into its Dive 2 steering signal.
@@ -787,6 +787,28 @@ pub fn classify_dormant_wake(transcript: &str, wake_word: &str) -> DormantWakeDe
         DormantWakeDecision::AmbiguousBare
     } else {
         DormantWakeDecision::Direct { command: cmd }
+    }
+}
+
+/// Standby requires an explicit greeting. Never wake on a bare product name.
+pub(crate) fn hey_dive(transcript: &str) -> Option<String> {
+    let first = transcript.split_whitespace().next()?.trim_matches([',', '.', '!', '?']);
+    if !first.eq_ignore_ascii_case("hey") {
+        return None;
+    }
+    match classify_dormant_wake(transcript, "dive") {
+        DormantWakeDecision::None => None,
+        DormantWakeDecision::AmbiguousBare => Some(String::new()),
+        DormantWakeDecision::Direct { command } => Some(command),
+    }
+}
+
+#[test]
+fn standby_requires_address_and_preserves_the_request() {
+    assert_eq!(hey_dive("Hey, Dive!"), Some(String::new()));
+    assert_eq!(hey_dive("Hey Dive, explain GitHub."), Some("explain GitHub.".into()));
+    for aside in ["Dive", "Hey diver!", "say Hey Dive", "Hey Dive is open", "Cancel"] {
+        assert_eq!(hey_dive(aside), None);
     }
 }
 

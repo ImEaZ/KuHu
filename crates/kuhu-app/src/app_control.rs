@@ -23,6 +23,10 @@ pub fn spawn(
                 Err(RecvError::Closed) => break,
             };
             match command {
+                AppCommand::HideOutput => crate::notch::dismiss_output(),
+                AppCommand::StopSpeaking => {
+                    voice.speech_guard().cancel_on_barge_in();
+                }
                 AppCommand::StopListening => {
                     // The model can ask for this while the user is still talking. Hear them out.
                     for _ in 0..150 {

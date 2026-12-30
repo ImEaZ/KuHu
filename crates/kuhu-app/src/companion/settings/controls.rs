@@ -46,6 +46,18 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     ),
             )
             .child(toggle_row(
+                "Show notch at bottom",
+                "Keep browser tabs clear. The panel floats above the bottom edge and expands upward.",
+                s.cfg_snapshot.bottom_notch,
+                "sw-bottom-notch",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.bottom_notch = !s.cfg_snapshot.bottom_notch;
+                    s.commit_config(true);
+                    crate::notch::wake();
+                },
+                k,
+            ))
+            .children((!s.cfg_snapshot.bottom_notch).then(|| toggle_row(
                 "Floating notch",
                 "Show a rounded panel with a gap at the top of the screen.",
                 s.cfg_snapshot.floating_notch,
@@ -56,10 +68,10 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                     crate::notch::wake();
                 },
                 k,
-            ))
+            )))
             .child(toggle_row(
                 "Hide notch",
-                &format!("Keep the top notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
+                &format!("Keep the notch off screen. Shortcuts, the {TRAY} icon and Esc to stop still work."),
                 s.cfg_snapshot.hide_notch,
                 "sw-hide-notch",
                 |s: &mut CompanionState| {
@@ -70,7 +82,7 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
             ))
             .child(toggle_row(
                 "Answers on screen",
-                "Write replies on a blank part of the screen instead of in the notch, and circle what they are about. Skips confirmations of things you can see. Esc hides a reply.",
+                "Write replies on a blank part of the display with your pointer instead of in the notch, and circle what they are about. Skips confirmations of things you can see. Esc hides a reply.",
                 s.cfg_snapshot.answers_on_screen,
                 "sw-answers-on-screen",
                 |s: &mut CompanionState| {
@@ -242,6 +254,17 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
     );
     let other = section_card("Voice and memory", col().w_full().gap(10.)
             .children(cfg!(windows).then(|| toggle_row(
+                "Hold to talk",
+                "Hold the microphone shortcut to speak. Release to finish without stopping the task.",
+                s.cfg_snapshot.hotkeys.hold_to_talk,
+                "sw-hold-to-talk",
+                |s: &mut CompanionState| {
+                    s.cfg_snapshot.hotkeys.hold_to_talk = !s.cfg_snapshot.hotkeys.hold_to_talk;
+                    s.commit_config(true);
+                },
+                k,
+            )))
+            .children(cfg!(windows).then(|| toggle_row(
                 "Unfiltered microphone",
                 "Skips the noise removal of the audio driver, which can cut the first sounds of words.",
                 s.cfg_snapshot.voice.raw_microphone,
@@ -315,7 +338,11 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                         .clone()
                                         .unwrap_or_else(|| {
                                             if s.recording_hotkey {
-                                                "Press Ctrl/Alt/Shift + key now (Esc to cancel)".into()
+                                                if cfg!(target_os = "macos") {
+                                                    "Press a combination with Cmd, Ctrl, Option or Shift. Esc cancels.".into()
+                                                } else {
+                                                    "Press Ctrl/Alt/Shift + key now (Esc to cancel)".into()
+                                                }
                                             } else if s.deps.is_some() && !crate::notch::registered() {
                                                 "Current shortcut unavailable — record a new one".into()
                                             } else {
@@ -353,7 +380,26 @@ pub(super) fn control_settings(s: &CompanionState, k: &Kit, stack: bool) -> El {
                                     .key("btn-record-hotkey"),
                             ),
                     ),
-            ),
+            )
+            .child(if cfg!(target_os = "macos") && !s.recording_hotkey {
+                line()
+                    .child(col().grow(1.).shrink().min_w(0.).child(
+                        TextInput::new(&s.hotkey_edit)
+                            .width(None)
+                            .on_edit(|s: &mut CompanionState| &mut s.hotkey_edit)
+                            .on_submit(|s: &mut CompanionState, _| s.apply_typed_hotkey())
+                            .label("Type a shortcut, e.g. Cmd+Shift+K")
+                            .build(k)
+                            .key("manual-mic-shortcut"),
+                    ))
+                    .child(Button::new("Apply shortcut")
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut CompanionState| s.apply_typed_hotkey())
+                        .build(k)
+                        .key("apply-mic-shortcut"))
+            } else { col() }),
     );
+
     col().w_full().gap(16.).child(appearance).child(tasks).child(safety).child(other)
 }

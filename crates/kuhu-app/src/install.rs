@@ -6,6 +6,9 @@
 //!   and linear backoff, writing lock-free at exact offsets into a pre-allocated `.part` file.
 //! - Falls back cleanly to single-stream download with 3x retry when Range isn't supported.
 //! - Verifies full SHA-256 digest before atomic replace and skips already-verified files on disk.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod piper;
+
 use anyhow::{Context, Result, anyhow, ensure};
 use kuhu_core::{SpeechModel, VoiceConfig, paths::{ONNX_LIB, TRANSCRIBE_LIB}};
 use sha2::{Digest, Sha256};
@@ -99,24 +102,25 @@ const ONEJEV_FILES: [PinnedFile; 2] = [
     ),
 ];
 
-/// Pinned immutable Hugging Face files for unified 4-mode `Dive-Vision-0.8B`
-/// (domain-imatrix Q4_K_M + mmproj-Q8_0 + RIL GBNF, 620 MiB total — replaces both Reflex & OneJev).
+/// Pinned immutable Hugging Face files for unified 5-mode `Dive-Vision-0.8B v2.5`
+/// (A100 full-param BF16 unfrozen ViT, 90.7% zero-shot ScreenSpot, 92.5% Live Eyes, 100% OneJev;
+/// domain-imatrix Q4_K_M + fine-tuned mmproj-Q8_0 + RIL GBNF, 620 MiB total).
 const DIVE_VISION_FILES: [PinnedFile; 3] = [
     (
         kuhu_providers::onejev::DIVE_VISION_MODEL_FILE,
-        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/0356c51e59634c91aa792ef7d08908efd0d90226/dive-vision-0.8b-Q4_K_M.gguf",
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/08b515f82767d32fde8d02672fb1822b109b6902/dive-vision-0.8b-Q4_K_M.gguf",
         534_707_392,
-        "611a2180fdbaa3159064e646dae84a4fd08340d4d6acc02d22dea663e78769f7",
+        "8c5473ac40cb8e18301ec347b6fadd922fba990cfc8057bc2a7e62ae0fa75c56",
     ),
     (
         kuhu_providers::onejev::DIVE_VISION_MMPROJ_FILE,
-        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/0356c51e59634c91aa792ef7d08908efd0d90226/dive-vision-0.8b.mmproj-Q8_0.gguf",
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/08b515f82767d32fde8d02672fb1822b109b6902/dive-vision-0.8b.mmproj-Q8_0.gguf",
         115_923_136,
-        "f1d6ceca3b686467071107762003623c2df972adce71f37953eb8f93126006f5",
+        "833083ec46616f7ea99d37dde723c4ccfbb01912623f450ec91c9d37a7c15281",
     ),
     (
         "dive_vision_ril.gbnf",
-        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/0356c51e59634c91aa792ef7d08908efd0d90226/dive_vision_ril.gbnf",
+        "https://huggingface.co/alisharjeell/dive-vision-0.8b-gguf/resolve/08b515f82767d32fde8d02672fb1822b109b6902/dive_vision_ril.gbnf",
         1_336,
         "01a4677b990a95a840b891a2aaed4a3476f0e0f471175ed41f62880ef9cad5c3",
     ),

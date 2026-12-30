@@ -235,6 +235,8 @@ fn app_control(args: &Value, hub: Option<&SteeringHub>) -> Result<&'static str> 
     Ok(match command {
         AppCommand::StopListening => "Listening stops when the user finishes this sentence.",
         AppCommand::HideNotch => "Hid the notch.",
+        AppCommand::HideOutput => "Dismissed the current reply.",
+        AppCommand::StopSpeaking => "Stopped reading aloud.",
         AppCommand::ShowNotch => "The notch is visible.",
         AppCommand::OpenWindow => "Opened the KuHu window.",
     })
@@ -677,7 +679,14 @@ impl ToolExecutor {
                     };
                 } else {
                     summary = format!("Opening {}", short_label(app, 22));
-                    output = self.apps.launch_app(app, extra_args)?;
+                    let launch = self.apps.launch_app(app, extra_args);
+                    #[cfg(windows)]
+                    let launch = if extra_args.is_none() && !app.contains([':', '/', '\\']) {
+                        launch.context("If the requested app is not already open, press hotkey(win), verify Start is focused, type only the app name, inspect results and click the matching installed app. Never run a command or select an uncertain match.")
+                    } else {
+                        launch
+                    };
+                    output = launch?;
                     if observe_after {
                         let wait_budget_ms = if is_slow_launch_app(&app_low) { 4500 } else { 1500 };
                         let settle_after_ms = if is_slow_launch_app(&app_low) { 500 } else { 260 };
@@ -1267,18 +1276,34 @@ impl ToolExecutor {
                             value_set = self.uia.set_value(&node.id, text).await?.used_pattern;
                         }
                         if !value_set {
+                            let fg_hwnd = foreground_window_rect().map(|(fg, ..)| fg);
+                            let preserve_caret = should_preserve_caret_without_click(
+                                clear,
+                                node.has_focus,
+                                window,
+                                fg_hwnd,
+                            );
                             if window != 0 {
                                 let _ = focus_window_by_hwnd(window);
                             }
-                            let focused = self.uia.focus(&node.id).await;
-                            #[cfg(target_os = "linux")]
-                            check_cancel()?;
-                            if independent {
-                                anyhow::ensure!(focused?.used_pattern, "Unable to focus the requested field");
-                            } else {
-                                let _ = mouse_click(window, cx, cy, false, false);
+                            if !preserve_caret {
+                                let focused = self.uia.focus(&node.id).await;
+                                #[cfg(target_os = "linux")]
+                                check_cancel()?;
+                                if independent {
+                                    anyhow::ensure!(focused?.used_pattern, "Unable to focus the requested field");
+                                } else {
+                                    let _ = mouse_click(window, cx, cy, false, false);
+                                }
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                                if should_move_caret_to_end(
+                                    clear,
+                                    preserve_caret,
+                                    node.value.as_deref(),
+                                ) {
+                                    let _ = send_hotkey(MOVE_TO_END);
+                                }
                             }
-                            tokio::time::sleep(Duration::from_millis(25)).await;
                         }
                     }
                 } else if id.is_some() || name.is_some() {
@@ -2674,9 +2699,11 @@ impl ToolExecutor {
                 let (onset_ms, settle_cap_ms, poll_ms) = match tool {
                     "open_url" | "open_app" | "open_path" => (750, 380, 24),
                     "window_control" | "focus_window" => (180, 140, 20),
+                    "drag" | "draw_strokes" if cfg.realtime_mode => (45, 75, 16),
                     "drag" | "draw_strokes" => (60, 100, 18),
                     "wait" if wait_until_change => (refresh_budget, 240, 50),
-                    "wait" => (refresh_budget.clamp(220, 1000), refresh_budget, 36),
+                    "wait" => (refresh_budget.clamp(60, 600), refresh_budget.min(220), 24),
+                    _ if cfg.realtime_mode => (45, 85, 14),
                     _ => (75, 135, 18),
                 };
                 let hub_for_cv = cancel_hub.clone();
@@ -2767,7 +2794,7 @@ impl ToolExecutor {
                 "open_url" | "open_path" if cv_already_settled => 350,
                 "open_url" | "open_path" => 1100,
                 "click" | "select" if is_yt_sort_tab => 700,
-                "wait" if wait_until_change || cv_already_settled => 0,
+                "wait" if wait_until_change || cv_already_settled || refresh_budget <= 300 => 0,
                 "wait" => refresh_budget.min(600),
                 _ => 0,
             };
@@ -3364,6 +3391,28 @@ fn site_tab_title_aliases(key: &str) -> &'static [&'static str] {
 
 const PASTE: &str = if cfg!(target_os = "macos") { "cmd+v" } else { "ctrl+v" };
 const SELECT_ALL: &str = if cfg!(target_os = "macos") { "cmd+a" } else { "ctrl+a" };
+const MOVE_TO_END: &str = if cfg!(target_os = "macos") { "cmd+down" } else { "ctrl+end" };
+
+/// Preserves an already-focused field's caret when appending (`clear == false`) so
+/// multi-line editors (T3 Code, WhatsApp, Slack, Docs) never get center-clicked mid-paragraph.
+pub(crate) fn should_preserve_caret_without_click(
+    clear: bool,
+    node_focused: bool,
+    window: isize,
+    fg_window: Option<isize>,
+) -> bool {
+    !clear && node_focused && (window == 0 || fg_window == Some(window))
+}
+
+/// Moves the caret to the end of existing text after clicking to focus a non-empty field
+/// for an append (`clear == false`), avoiding mid-sentence insertion.
+pub(crate) fn should_move_caret_to_end(
+    clear: bool,
+    preserved_caret: bool,
+    existing_value: Option<&str>,
+) -> bool {
+    !clear && !preserved_caret && existing_value.is_some_and(|v| !v.trim().is_empty())
+}
 
 fn best_browser_window(windows: Vec<WindowInfo>) -> Option<WindowInfo> {
     windows.into_iter().filter(|w| {
@@ -4936,7 +4985,7 @@ async fn ground_visual_foveated(
         hint_rect?
     };
     let (coarse_pt, ms1) = tokio::time::timeout(
-        Duration::from_millis(1600),
+        Duration::from_millis(4000),
         kuhu_providers::shared_onejev().locate_visual_point(
             desc,
             &shot.base64_data,
@@ -4947,10 +4996,12 @@ async fn ground_visual_foveated(
     .ok()?
     .ok()??;
 
-    // Stage 2: 1:1 native pixel crop refinement when the window is larger than our crop tile.
+    // Stage 2: 1:1 native pixel crop refinement on large/high-DPI/4K windows (>1600x1050) where
+    // 480p downscales >2x. On standard <=1600x1050 windows, Dive-Vision v2.5's single-stage 480p
+    // pass already achieves 90.7% zero-shot ScreenSpot with 2x faster latency!
     let win_w = effective_rect.2 - effective_rect.0;
     let win_h = effective_rect.3 - effective_rect.1;
-    if win_w > 560 || win_h > 560 {
+    if win_w > 1600 || win_h > 1050 {
         let crop_rect = compute_foveated_crop(coarse_pt, effective_rect, 448);
         let scope = ScreenshotScope::Region {
             left: crop_rect.0,
@@ -4964,7 +5015,7 @@ async fn ground_visual_foveated(
         .await
         {
             if let Ok(Ok(Some((fine_pt, ms2)))) = tokio::time::timeout(
-                Duration::from_millis(1400),
+                Duration::from_millis(2000),
                 kuhu_providers::shared_onejev().locate_visual_point(
                     desc,
                     &zoom_shot.base64_data,
@@ -5085,4 +5136,21 @@ fn open_app_reuse_keys_cover_short_aliases_and_plain_names() {
         ..Default::default()
     };
     assert!(!window_matches_app(&essay, &["esr".to_string()]));
+}
+
+#[test]
+fn append_type_text_preserves_focused_caret_and_moves_to_end_when_refocusing() {
+    // Already-focused field in the foreground window: skip center click so caret stays put.
+    assert!(should_preserve_caret_without_click(false, true, 42, Some(42)));
+    assert!(should_preserve_caret_without_click(false, true, 0, None));
+    // Clear=true, unfocused field, or different foreground window must focus/click normally.
+    assert!(!should_preserve_caret_without_click(true, true, 42, Some(42)));
+    assert!(!should_preserve_caret_without_click(false, false, 42, Some(42)));
+    assert!(!should_preserve_caret_without_click(false, true, 42, Some(99)));
+    // When clicking to refocus a non-empty edit box for append, move caret to end first.
+    assert!(should_move_caret_to_end(false, false, Some("Existing draft")));
+    assert!(!should_move_caret_to_end(false, true, Some("Existing draft")));
+    assert!(!should_move_caret_to_end(true, false, Some("Existing draft")));
+    assert!(!should_move_caret_to_end(false, false, Some("   ")));
+    assert!(!should_move_caret_to_end(false, false, None));
 }

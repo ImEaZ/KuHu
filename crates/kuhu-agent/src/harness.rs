@@ -315,8 +315,8 @@ impl AgentHarness {
         self.live_status.write().status_text = text.into();
     }
 
-    async fn retry_offline(&self, attempt: u8, run_id: &str, step: usize) {
-        let label = format!("Offline - retrying {attempt}/3");
+    async fn retry_network(&self, attempt: u8, run_id: &str, step: usize) {
+        let label = format!("Connection interrupted - retrying {attempt}/3");
         {
             let mut st = self.live_status.write();
             st.network_prompt = Some(label.clone());
@@ -325,7 +325,7 @@ impl AgentHarness {
             st.thinking_text = label.clone();
         }
         self.traces.push_event(run_id, TraceEvent::new(
-            step, TraceEventKind::StatusUpdate, "Offline retry", &label,
+            step, TraceEventKind::StatusUpdate, "Network retry", &label,
         ));
         tokio::select! {
             _ = self.hub.cancelled() => {}
@@ -577,6 +577,7 @@ impl AgentHarness {
             cfg.account_id(&cfg.provider)
         );
         let mut active_lens_prompt: Option<String> = None;
+        let mut last_point = None;
         let mut pending_images: Vec<ChatImage> = Vec::new();
         let mut view_baseline = ViewBaseline::default();
         if last_snap.is_some() {
@@ -634,6 +635,7 @@ impl AgentHarness {
         let mut parse_failures = 0;
         let mut provider_blocked = false;
         let mut reminded_renderer = false;
+        let mut reminded_desktop = false;
         let mut reminded_annotate = false;
         let mut task_created_at = Instant::now();
         let mut last_action_report = String::new();
@@ -766,7 +768,7 @@ impl AgentHarness {
             .map(|p| p.pending_tasks.clone()).unwrap_or_default();
         let mut transition: Option<Change> = None;
         let mut round = 0usize;
-        let mut offline_attempts = 0u8;
+        let mut retry_attempts = 0u8;
         let linux_independent = cfg!(target_os = "linux") && cfg.pointer_independent_mode;
         let readiness_ttl = Duration::from_secs(cfg.readiness_ttl_secs.max(15));
         let mut model_ready = cfg.saves_model_requests() || providers.is_ready_cached(
@@ -981,6 +983,7 @@ impl AgentHarness {
                 verification_frame = false;
                 parse_failures = 0;
                 reminded_renderer = false;
+                reminded_desktop = false;
                 reminded_annotate = false;
                 progress = Progress::default();
                 last_tool_sig.clear();
@@ -1108,6 +1111,7 @@ impl AgentHarness {
                 last_snap = None;
             }
             round += 1;
+            let actions_before_turn = local_actions_count + streamed_actions_count;
             let continuous_mode = is_continuous_until_stop_goal(&input.text);
             if !continuous_mode && cfg.max_steps > 0 && round > cfg.max_steps {
                 break;
@@ -1540,6 +1544,8 @@ impl AgentHarness {
                             .then(|| crate::local::click_visible_button(&input.text, last_snap.as_ref()?))
                             .flatten()
                     });
+                // A question about the user's pointer is for the planner, not a local click.
+                let direct = direct.filter(|_| input.pointer.is_none());
                 // Only classify an unresolved, complete request. Cache the hint over
                 // the one cold-readiness retry, never over a change of intent.
                 #[cfg(target_os = "linux")]
@@ -1701,15 +1707,15 @@ impl AgentHarness {
                                 st.network_badge = net.notch_badge();
                                 st.network_prompt = net.user_prompt();
                             }
-                            // Only restart an untouched first turn. Re-enter planning to drain
+                            // Retry only when this turn dispatched nothing. Re-enter planning to drain
                             // new speech and rebuild the request, never replay a committed tool.
-                            if cfg.network_health_monitoring && retry_initial_turn(
-                                &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
+                            if retry_network_turn(
+                                &diag, retry_attempts, local_actions_count + streamed_actions_count != actions_before_turn,
                             ) {
-                                offline_attempts += 1;
+                                retry_attempts += 1;
                                 providers.invalidate_readiness(&cfg.provider);
                                 model_ready = false;
-                                self.retry_offline(offline_attempts, &run_id, step).await;
+                                self.retry_network(retry_attempts, &run_id, step).await;
                                 if pinned_hwnd.is_none() { last_snap = None; }
                                 round -= 1;
                                 continue 'planning;
@@ -2641,6 +2647,13 @@ impl AgentHarness {
             }
             if let Some(lens_block) = active_lens_prompt.take() {
                 turn_prompt.push_str(&lens_block);
+                last_point = input.pointer;
+            } else if cfg.pointer_context && input.pointer != last_point && pinned_hwnd.is_none() {
+                last_point = input.pointer;
+                if let Some(point) = input.pointer {
+                    let context = crate::point::describe(point, last_snap.as_ref(), &cfg, &self.executor.uia).await;
+                    turn_prompt.push_str(&context);
+                }
             }
             if !steer_notes.is_empty() {
                 turn_prompt.push_str(&steer_notes.join("\n"));
@@ -2667,6 +2680,9 @@ impl AgentHarness {
                 }
                 turn_prompt.push_str("\nCURRENT SCREEN UIA DOM:\n");
                 turn_prompt.push_str(&snap.to_compact_prompt(90));
+            }
+            if cfg.realtime_mode || cfg.reasoning_effort == kuhu_core::ReasoningEffort::None {
+                turn_prompt.push_str("\n[REAL-TIME FAST PATH]: Keep reasoning near zero and emit {\"steps\":[...]} immediately. Do not add precautionary wait or snippet/screenshot calls after routine typing or keypresses; batch deterministic actions (e.g., 6-12 directional keys in grid games, or final type_text + done when speech is final).");
             }
             turn_prompt.push_str("\nReply with ONE JSON object for the next action (or {\"done\":\"<verified summary>\"} only after the action actually succeeded):");
 
@@ -3015,47 +3031,25 @@ impl AgentHarness {
                 turn_prompt = format!("Review only. Goal: {}\nExecuted: {}\n{}\nReturn one JSON object. Do not repeat the drawing.",
                     input.text, last_action_report, auto_shot_note.lines().next().unwrap_or(""));
             }
-            // Smart Adaptive Effort in Ultra-Fast mode:
-            // Keep instant zero-think `Off` ONLY for short, single-step, unambiguous DOM turns
-            // (0 prior actions in THIS task, <=8 words, no images/dictation/drawing/highlight/games).
-            // Automatically use `Low` on multi-step, visual, dictation, correction, highlight,
-            // drawing, game, or recovery turns so intelligence stays razor-sharp!
-            let needs_smart_reasoning = {
-                let low = input.text.trim().to_ascii_lowercase();
-                let wc = kuhu_core::thai::word_count(&low);
-                wc > 8
-                    || !pending_images.is_empty()
-                    || crate::plan_guard::goal_is_highlight_only(&input.text)
-                    || drawing_request(&input.text)
-                    || drawing_follow_up(&input.text)
-                    || [
-                        "write ", "type ", "say ", "reply ", "send ", "message ", "color ",
-                        "colour ", "chess", "play ", "not ", "no,", "wrong", "instead",
-                        "highlight", "annotate", "screenshot", "snippet", " and ", " then ",
-                    ]
-                    .iter()
-                    .any(|kw| low.contains(kw))
-            };
+            // Respect explicit Effort=Off (`ReasoningEffort::None`) in Ultra-Fast / Real-Time mode!
+            // Previously bumping on `task_actions_taken >= 1` or common verbs ("type", "play", "and",
+            // "color", >8 words) forced Low thinking (3.5s-7.8s/turn) on nearly every normal turn.
+            // Only step up Off -> Low when actually recovering from a failure/repeat/parse error!
             let adaptive_effort_bump = cfg.ultra_fast_mode
                 && cfg.reasoning_effort == kuhu_core::ReasoningEffort::None
-                && (!recovery_note.is_empty()
-                    || repeat_count > 0
-                    || parse_failures > 0
-                    || task_actions_taken >= 1
-                    || needs_smart_reasoning);
+                && (!recovery_note.is_empty() || repeat_count > 0 || parse_failures > 0);
             let turn_effort = if adaptive_effort_bump {
                 self.traces.push_event(
                     &run_id,
                     TraceEvent::new(
                         step,
                         TraceEventKind::LocalDecision,
-                        "Adaptive effort → Low",
+                        "Adaptive effort → Low (recovery)",
                         format!(
-                            "Ultra-Fast stepped up Off → Low (task_actions={}, smart={}, recovery={}, repeats={}) to preserve accuracy.",
-                            task_actions_taken,
-                            needs_smart_reasoning,
+                            "Stepped up Off → Low for recovery (recovery={}, repeats={}, parse_failures={}).",
                             !recovery_note.is_empty(),
-                            repeat_count
+                            repeat_count,
+                            parse_failures
                         ),
                     ),
                 );
@@ -3852,15 +3846,17 @@ impl AgentHarness {
                     ) {
                         providers.invalidate_readiness(&cfg.provider);
                     }
-                    // Only restart an untouched first turn. Re-enter planning to drain
+                    // Retry only when this turn dispatched nothing. Re-enter planning to drain
                     // new speech and rebuild the request, never replay a committed tool.
-                    if cfg.network_health_monitoring && retry_initial_turn(
-                        &diag, offline_attempts, round, local_actions_count + streamed_actions_count,
+                    if retry_network_turn(
+                        &diag, retry_attempts, local_actions_count + streamed_actions_count != actions_before_turn,
                     ) {
-                        offline_attempts += 1;
+                        retry_attempts += 1;
                         providers.invalidate_readiness(&cfg.provider);
                         model_ready = false;
-                        self.retry_offline(offline_attempts, &run_id, step).await;
+                        // A failed request consumed no planning turn.
+                        if !continuous_mode { progress.idle = progress.idle.saturating_sub(1); }
+                        self.retry_network(retry_attempts, &run_id, step).await;
                         if pinned_hwnd.is_none() { last_snap = None; }
                         round -= 1;
                         continue 'planning;
@@ -3961,6 +3957,18 @@ impl AgentHarness {
             if !early.agrees(&decision) {
                 last_action_report = streamed_batch_reports.join("\n");
                 recovery_note = "An early step failed or the completed plan changed. Verify the current screen before continuing. Do not repeat completed actions.".into();
+                continue 'planning;
+            }
+
+            // Correct a mistaken capability claim once. Never issue input from the
+            // claim itself or replay steps already sent by the streaming executor.
+            if !reminded_desktop && streamed_batch_reports.is_empty()
+                && matches!(&decision, AgentDecision::Done { summary, .. } if missing_desktop_tools(summary))
+            {
+                reminded_desktop = true;
+                recovery_note = "KuHu executes the JSON desktop steps you return. Inspect the current screen first, then use the supported actions for the user's request. Do not repeat completed actions. Respect permission limits and report any actual blocker.".into();
+                self.traces.push_event(&run_id, TraceEvent::new(step, TraceEventKind::StatusUpdate,
+                    "Clarifying desktop controls", &recovery_note));
                 continue 'planning;
             }
 
@@ -6928,9 +6936,7 @@ struct Progress {
     goal: String,
     idle: usize,
     recent: std::collections::VecDeque<u64>,
-    #[cfg(target_os = "linux")]
     framing_granted: bool,
-    #[cfg(target_os = "linux")]
     recovery_granted: bool,
     #[cfg(target_os = "linux")]
     input_since_capture: bool,
@@ -7016,7 +7022,6 @@ impl Progress {
         action.args.hash(&mut h);
         let key = h.finish();
         let passive = matches!(action.tool.as_str(), "wait" | "watch_dom" | "inspect" | "screenshot" | "snippet");
-        #[cfg(target_os = "linux")]
         if changed {
             self.framing_granted = false;
             self.recovery_granted = false;
@@ -7033,6 +7038,22 @@ impl Progress {
         if self.recent.len() == 64 { self.recent.pop_front(); }
         self.recent.push_back(key);
     }
+}
+
+#[test]
+fn fresh_visual_evidence_gets_one_turn_to_answer_at_the_idle_limit() {
+    let mut p = Progress::default();
+    for _ in 0..3 { assert!(!p.stalled("identify shapes")); }
+    for crop in [1, 2] {
+        p.observe(&PlannedStep { tool: "snippet".into(), args: serde_json::json!({"crop":crop}) }, false);
+        assert_eq!(p.stalled("identify shapes"), crop == 2);
+    }
+    assert!(!p.stalled("read totals"));
+    let shot = PlannedStep { tool: "screenshot".into(), args: serde_json::json!({}) };
+    p.observe(&shot, false);
+    for _ in 0..2 { assert!(!p.stalled("read totals")); }
+    p.observe(&shot, false);
+    assert!(p.stalled("read totals"));
 }
 
 #[test]
@@ -7264,6 +7285,26 @@ fn drawing_follow_up(goal: &str) -> bool {
 fn has_prefix(word: &str, prefixes: &[&str]) -> bool {
     let word = kuhu_core::french::fold(&kuhu_core::romanian::fold(&word.to_lowercase()));
     prefixes.iter().any(|p| word.starts_with(p))
+}
+
+fn missing_desktop_tools(summary: &str) -> bool {
+    let s = summary.to_ascii_lowercase().replace('’', "'");
+    !["permission", "denied", "restricted", "blocked", "disabled", "policy", "unauthorized"]
+        .iter().any(|reason| s.contains(reason))
+        && ["can't control your computer", "cannot control your computer", "can't access your desktop",
+            "cannot access your desktop", "don't have access to your computer", "no computer use tools",
+            "no computer-use tools", "don't have computer use", "can't interact with your screen",
+            "cannot interact with your screen", "can't see your screen", "cannot see your screen"]
+            .iter().any(|claim| s.contains(claim))
+}
+
+#[test]
+fn distinguish_missing_desktop_tools_from_actual_blockers() {
+    assert!(missing_desktop_tools("I can’t control your computer from this chat."));
+    assert!(missing_desktop_tools("I have no computer-use tools."));
+    assert!(!missing_desktop_tools("I cannot see your screen because permission was denied."));
+    assert!(!missing_desktop_tools("I cannot access your desktop folder because it is restricted."));
+    assert!(!missing_desktop_tools("Opened the app."));
 }
 
 fn missing_draw_tool(summary: &str) -> bool {
@@ -8190,8 +8231,9 @@ fn should_visually_verify_missing_claim(summary: &str) -> bool {
     .any(|p| low.contains(p))
 }
 
-fn retry_initial_turn(diag: &FailureDiagnosis, attempts: u8, round: usize, dispatched: usize) -> bool {
-    matches!(diag, FailureDiagnosis::Offline) && attempts < 3 && round == 1 && dispatched == 0
+fn retry_network_turn(diag: &FailureDiagnosis, attempts: u8, dispatched: bool) -> bool {
+    use FailureDiagnosis::*;
+    !dispatched && attempts < 3 && matches!(diag, Offline | WeakInternet | ProviderTimeout | TransportError)
 }
 
 #[test]
@@ -8284,16 +8326,17 @@ fn rejects_zero_action_hallucinated_done_for_action_goals() {
 }
 
 #[test]
-fn offline_retries_are_bounded_and_never_replay_actions() {
+fn network_retries_are_bounded_and_never_replay_actions() {
     use FailureDiagnosis::*;
-    for n in 0..3 {
-        assert!(retry_initial_turn(&Offline, n, 1, 0));
+    for reason in [Offline, WeakInternet, ProviderTimeout, TransportError] {
+        for attempt in 0..3 {
+            assert!(retry_network_turn(&reason, attempt, false));
+            assert!(!retry_network_turn(&reason, attempt, true));
+        }
+        assert!(!retry_network_turn(&reason, 3, false));
     }
-    assert!(!retry_initial_turn(&Offline, 3, 1, 0));
-    assert!(!retry_initial_turn(&Offline, 0, 1, 1));
-    assert!(!retry_initial_turn(&Offline, 0, 2, 0));
-    for reason in [InvalidModel, AuthRequired, QuotaExceeded] {
-        assert!(!retry_initial_turn(&reason, 0, 1, 0));
+    for reason in [InvalidModel, AuthRequired, QuotaExceeded, ProviderSlow] {
+        assert!(!retry_network_turn(&reason, 0, false));
     }
 }
 
@@ -8346,12 +8389,49 @@ fn track_scroll(
             action.output.push_str(" [unchanged at probable boundary, do not repeat]");
         }
         _ => {
-            if prior.is_some() {
-                if let Some(t) = record.verified_scroll.as_mut() { t.consecutive_unchanged += 1; }
-            } else { record.invalidate_scroll_target(); }
-            action.output.push_str(" [movement unconfirmed. Check the panel before repeating.]");
+            // Virtualized Electron/web views (e.g. T3 Code Conversation, Google Docs, PDFs) often
+            // omit per-line UIA rows inside the scrollable pane even though pixels visibly scrolled.
+            // Accept strong CV tile movement (>=8/48 tiles, well above 1-3 tile tooltips/clocks)
+            // as verified visual scroll so local scroll commands finish cleanly in 0 cloud calls!
+            if !action.aborted_by_user
+                && action.cv_checked
+                && parse_cv_changed_tiles(&action.output).is_some_and(|tiles| tiles >= 8)
+            {
+                action.observed_effect = true;
+                action.output.push_str(" [verified visual scroll]");
+                record.record_verified_scroll(crate::task_record::VerifiedScrollTarget {
+                    hwnd: new.window.hwnd,
+                    document_url: url,
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                    point_x: x,
+                    point_y: y,
+                    last_direction: direction.to_string(),
+                    visible_rows: Vec::new(),
+                    opener_name: None,
+                    generation,
+                    verified_at_ms: panel_clock_ms(),
+                    consecutive_unchanged: 0,
+                });
+            } else {
+                if prior.is_some() {
+                    if let Some(t) = record.verified_scroll.as_mut() { t.consecutive_unchanged += 1; }
+                } else { record.invalidate_scroll_target(); }
+                action.output.push_str(" [movement unconfirmed. Check the panel before repeating.]");
+            }
         }
     }
+}
+
+/// Extracts changed tile count `N` from `[CV: screen changed (N/48 tiles, ...)]`.
+fn parse_cv_changed_tiles(output: &str) -> Option<usize> {
+    let marker = "[CV: screen changed (";
+    let start = output.find(marker)? + marker.len();
+    let rest = &output[start..];
+    let slash = rest.find('/')?;
+    rest[..slash].trim().parse::<usize>().ok()
 }
 
 /// Limit the optimization to an explicitly planned image after bare keys.
@@ -8568,4 +8648,18 @@ fn standby_session_prewarm_waits_for_rollover_window() {
     for turn in 6..=10 {
         assert!(should_prewarm_standby_session(turn, 7));
     }
+}
+
+#[test]
+fn parses_cv_changed_tile_counts_for_visual_scroll_verification() {
+    assert_eq!(
+        parse_cv_changed_tiles(
+            "Sent scroll down x3 at (1536,912) [CV: screen changed (20/48 tiles, onset 18ms, settled in 271ms)]"
+        ),
+        Some(20)
+    );
+    assert_eq!(
+        parse_cv_changed_tiles("Sent scroll down x3 [CV: no visual screen change in 110ms]"),
+        None
+    );
 }

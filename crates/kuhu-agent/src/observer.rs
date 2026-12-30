@@ -162,8 +162,12 @@ impl ObservationRing {
                         None => true,
                         Some(prev) => prev.diff(&curr).is_visual_change(),
                     };
-                    let stale = last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(3200));
-                    if (changed || stale)
+                    let min_gap_elapsed =
+                        last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(2400));
+                    let stale = last_infer_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(4500));
+                    let fg_busy = kuhu_providers::shared_onejev().is_foreground_busy();
+                    if !fg_busy
+                        && ((changed && min_gap_elapsed) || stale)
                         && ring.active.load(Ordering::Acquire)
                         && ring.visual_enabled.load(Ordering::Acquire)
                     {
@@ -189,31 +193,33 @@ impl ObservationRing {
                             .and_then(Result::ok);
 
                             if let Some(shot) = shot {
-                                if let Ok(Ok(eye)) = tokio::time::timeout(
-                                    Duration::from_millis(1600),
-                                    kuhu_providers::shared_onejev().describe_screen_live(
-                                        &win_title,
-                                        &goal,
-                                        &shot.base64_data,
-                                    ),
-                                )
-                                .await
-                                {
-                                    ring.record_visual_eyes(LiveVisualEyes {
-                                        hwnd: curr.hwnd,
-                                        win_title,
-                                        summary: eye.summary,
-                                        infer_ms: eye.elapsed_ms,
-                                        captured_at: Instant::now(),
-                                    });
-                                    last_luma = Some(curr);
-                                    last_infer_at = Some(Instant::now());
+                                if !kuhu_providers::shared_onejev().is_foreground_busy() {
+                                    if let Ok(Ok(eye)) = tokio::time::timeout(
+                                        Duration::from_millis(4500),
+                                        kuhu_providers::shared_onejev().describe_screen_live(
+                                            &win_title,
+                                            &goal,
+                                            &shot.base64_data,
+                                        ),
+                                    )
+                                    .await
+                                    {
+                                        ring.record_visual_eyes(LiveVisualEyes {
+                                            hwnd: curr.hwnd,
+                                            win_title,
+                                            summary: eye.summary,
+                                            infer_ms: eye.elapsed_ms,
+                                            captured_at: Instant::now(),
+                                        });
+                                        last_luma = Some(curr);
+                                        last_infer_at = Some(Instant::now());
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(320)).await;
+                tokio::time::sleep(Duration::from_millis(450)).await;
             }
         });
     }
@@ -243,7 +249,7 @@ impl ObservationRing {
             .and_then(Result::ok);
             let Some(shot) = shot else { return };
             if let Ok(Ok(eye)) = tokio::time::timeout(
-                Duration::from_millis(1600),
+                Duration::from_millis(4500),
                 kuhu_providers::shared_onejev().describe_screen_live(
                     &win_title,
                     "",

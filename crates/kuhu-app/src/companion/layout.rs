@@ -51,6 +51,8 @@ impl Layout {
                 let shortcut = &s.cfg_snapshot.hotkeys.toggle_notch;
                 let tip = if s.voice_ui.listening {
                     "Speak naturally or type below".to_owned()
+                } else if s.voice_ui.monitoring && s.cfg_snapshot.voice.wake_on_hey_dive {
+                    format!("Say “Hey Dive” or press {shortcut} to speak")
                 } else if small {
                     format!("{shortcut} to speak")
                 } else {

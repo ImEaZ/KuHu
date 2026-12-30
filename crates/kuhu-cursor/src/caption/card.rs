@@ -114,10 +114,10 @@ impl Card {
         self.written = self.written.min(self.total());
     }
 
-    /// Goes to a column of another width or colour, with everything written.
-    pub fn settle(&mut self, text: &str, column: f32, light: bool) {
+    /// Goes to a column of another width or colour, or to a display with other pixels, with everything written.
+    pub fn settle(&mut self, text: &str, column: f32, light: bool, unit: f32) {
         self.rows.clear();
-        (self.column, self.light) = (column, light);
+        (self.column, self.light, self.unit) = (column, light, unit);
         self.write(text, self.complete);
         self.written = self.total();
         self.size = self.goal(0.);

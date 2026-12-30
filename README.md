@@ -52,11 +52,13 @@ Free Gemini keys have small limits for each model, shown in [AI Studio](https://
 
 **Sign out** asks for confirmation. Signing out of **Default** affects other apps using that same CLI login. **Remove** forgets a named connection in KuHu and leaves its local CLI files in place. Sign out first if you want to disconnect the login.
 
+If OpenCode sign-in exits with code 1, open a terminal and run `opencode auth login`. Choose an integration and complete its prompts, then select **Refresh models** in KuHu. If the picker stalls and `opencode auth login --help` lists `--standalone`, try `opencode auth login --standalone` to bypass the background service. The app selects this mode automatically when available.
+
 ## Check your connection
 
 Settings shows the email reported by Antigravity for the selected account. After switching accounts, allow a few seconds for the CLI to confirm the change. The notch shows a short plan while a task runs. The timeline keeps the plan with the actions it led to.
 
-If the model is slow, the notch reports the wait after six seconds. A connection error, an authentication failure and a quota limit have separate messages. Choose an available model in Settings before retrying.
+If the model is slow, the notch reports the wait after six seconds. A connection error, an authentication failure and a quota limit have separate messages. Interrupted planning requests can retry up to three times per run, after 1, 2 and 4 seconds. A turn that already dispatched an action won't automatically replay it. For authentication or quota errors, check your account or choose an available model.
 
 ## How it works
 
@@ -72,6 +74,14 @@ KuHu saves time by deciding which work Windows can do locally and which decision
 ### Three words at a time
 
 The [voice steerer](crates/kuhu-voice/src/steerer.rs) listens for partial transcripts from local speech recognition. Roughly every three words, it sends the **sentence so far** into the active run. It holds incomplete lead-ins like “Can you open” for a destination. Silence flushes the last few words. A clear local command can interrupt a pending first model turn.
+
+### Ask about something under your pointer
+
+Open **Settings → Voice → Voice and pointer**. Point at a button, label or warning and ask **“What does this mean?”** The app uses the physical mouse position when the question arrives. The selected provider can receive the coordinates, control label and help text. You can turn **Use my pointer for questions** off. If the control has no accessible label, include its name or describe the area.
+
+- **Wake with “Hey Dive”** is off by default. Install speech recognition first. Say **“Hey Dive”** to start normal listening, or **“Hey Dive, what does this mean?”** in one breath. Wait for the first pause so the app can verify the wake phrase. Use the shortcut again or say **“stop listening”** to return to standby. Standby keeps the mic and local recognizer running. Turn wake off to end standby.
+- **Read replies aloud** is off by default. On Windows x64, choose **Install and enable** for the local English Piper Lessac voice and runtime (86 MB download). During playback, speech recognition uses the mic for local controls even when wake is off. Say **“quiet”** or **“shush”**, or click the stop button next to **Reading aloud**. This leaves the answer visible. If your speakers drown out your voice, try headphones.
+- **Read at your own pace.** The notch stays open for the reply. Use **Previous** and **Next** on long answers. Click **Hide**, type **“hide the output”**, or say **“done reading”** while listening or in wake standby. This dismisses only the current answer.
 
 ### Interrupt a task and come back to it
 
@@ -195,8 +205,12 @@ See the [Linux setup and desktop compatibility guide](docs/linux.md) for runtime
 ## Using KuHu
 
 - Press **Alt+Shift+Space** to toggle listening. Change it in **Settings → Controls** and click **Save**. Try `Ctrl+Shift+K`. If Windows rejects the shortcut, the current binding stays active. Right-click the tray icon to open or quit the app.
+- On macOS, if the recorder misses a combination, type `Cmd+Shift+K` or `⌘⇧K` under **Settings → Controls → Microphone shortcut**. Press Enter or choose **Apply shortcut**. If macOS reserves that combination, choose another one.
+- On Windows, enable **Settings → Controls → Hold to talk** to mute the mic and finish your utterance when you release the shortcut. The task keeps running.
+- To leave browser tabs clear, turn on **Settings → Controls → Show notch at bottom**. Turn it off to restore the previous top style.
 - To keep the top notch off screen, turn on **Settings → Controls → Hide notch**. Shortcuts, the tray icon and **Esc** still work. Replies appear in the app's timeline.
-- With **Settings → Controls → Answers on screen**, replies are written on a blank part of the main display as they arrive, instead of in the notch. On Windows this is on until you turn it off. If the answer is about something you can see, such as a button or the video with the most views, it is circled too. It also works with the notch hidden. Actions you can see, such as opening a site, are not announced. **Esc** hides a reply. On a Mac it needs Screen Recording access to find a blank area.
+- With **Settings → Controls → Answers on screen**, replies are written on a blank part of the display with your pointer as they arrive, instead of in the notch. On Windows this is on until you turn it off. If the answer is about something you can see, such as a button or the video with the most views, it is circled too. It also works with the notch hidden. Actions you can see, such as opening a site, are not announced. **Esc** hides a reply. On a Mac it needs Screen Recording access to find a blank area.
+- On a Mac, **Settings → Permissions** shows whether KuHu has the access it needs. If access is on in System Settings but missing here, it may belong to an older build. Press **Reset**, reopen KuHu and allow access again.
 - To keep KuHu running when you close its window, turn on **Settings → Controls → Close to tray**. It is off by default, like **Hide notch**.
 - Control KuHu by voice or by typing: “stop listening”, “hide the notch”, “show the notch” and “open KuHu”. Natural variations and combinations work too, such as “could you stop listening and hide the notch”, and so does Indonesian: “berhenti mendengarkan”, “sembunyikan notch”, “tampilkan notch”. These run without a model turn, and a running task continues. If you pause after “stop”, that word cancels the task. Your provider handles other wordings. After “stop listening”, use the shortcut to talk again.
 - Launching KuHu while it is already running shows the running window instead of starting a second copy.
@@ -259,7 +273,7 @@ On a Mac, `cargo build --locked --release --workspace` and `cargo test --locked 
 
 Run `.\scripts\package.ps1` from the repository root to create `target\release\KuHu-Setup.exe`. Keep that filename when distributing it. Running `kuhu.exe` directly starts the portable version.
 
-On a Mac, run `./scripts/package-mac.sh` to create `target/release/KuHu-macOS-arm64.dmg` and the `.zip` that the updater downloads. Set `SIGN_IDENTITY` and `NOTARY_PROFILE` to sign and notarize it for distribution.
+On a Mac, run `./scripts/package-mac.sh` to create `target/release/KuHu-macOS-arm64.dmg` and the `.zip` that the updater downloads. Set `SIGN_IDENTITY` and `NOTARY_PROFILE` to sign and notarize it for distribution. Without `SIGN_IDENTITY` the build is signed ad-hoc, and macOS can ignore permissions given to an earlier build.
 
 For a stable release, update the workspace version and lockfile, push to main, then run [Publish KuHu](https://github.com/ImEaZ/KuHu/actions/workflows/windows-release.yml) from main. This manual workflow tests the workspace, builds the Windows installer and creates a GitHub release tagged with the executable version. [Publish KuHu for macOS](https://github.com/ImEaZ/KuHu/actions/workflows/macos-release.yml) then builds the Mac app and adds it to that release, so a failed Mac build never blocks Windows. Run it by hand to retry. Pushing commits alone does not publish anything. The public updater needs a stable release with those exact asset names and GitHub's SHA-256 digest. A private repository or an empty release list shows “No public release yet”.
 

@@ -43,6 +43,7 @@ static BACKING_SCALE: AtomicU32 = AtomicU32::new(0);
 // Keep the panel placement in sync with the rounded or flat pixels it displays.
 struct NotchFrame {
     pixels: Pixmap,
+    bottom: bool,
     lift: f32,
 }
 
@@ -329,9 +330,9 @@ pub(super) fn hide(_: Window) {
     });
 }
 
-pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
+pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32, bottom: bool) {
     let scale = scale.max(1.0);
-    let frame = NotchFrame { pixels: frame.clone(), lift };
+    let frame = NotchFrame { pixels: frame.clone(), bottom, lift };
     if NEXT_FRAME.lock().replace((frame, scale)).is_some() {
         return; // The main thread has yet to draw the frame this one replaces.
     }
@@ -347,13 +348,18 @@ pub(super) fn present(_: Window, frame: &Pixmap, scale: f32, lift: f32) {
         if BACKING_SCALE.swap(backing.to_bits(), Ordering::Relaxed) != backing.to_bits() {
             wake();
         }
-        let NotchFrame { pixels: frame, lift } = frame;
+        let NotchFrame { pixels: frame, bottom, lift } = frame;
         let Some(image) = image_from_pixmap(&frame) else { return };
         let size = NSSize::new(frame.width() as f64 / scale as f64, frame.height() as f64 / scale as f64);
         let bounds = screen.frame();
         let camera = screen.safeAreaInsets().top;
         let inset = notch_inset(bounds, screen.visibleFrame(), camera, lift);
-        let rect = below_camera(bounds, inset, size);
+        let mut rect = below_camera(bounds, inset, size);
+        if bottom {
+            // AppKit coordinates grow upward. Keep clear of the Dock.
+            let visible = screen.visibleFrame();
+            rect.origin.y = visible.origin.y + f64::from(FLOATING_GAP).min((visible.size.height - size.height).max(0.));
+        }
         UI.with_borrow(|ui| {
             if let Some((panel, _)) = ui {
                 show_image(panel, rect, &image, 1.0);

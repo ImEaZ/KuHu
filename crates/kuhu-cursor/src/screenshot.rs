@@ -570,23 +570,11 @@ impl ScreenshotResult {
     }
 }
 
-/// Windows leaves our own overlays out of every capture. The region is in points.
-#[cfg(windows)]
-pub(crate) fn capture_without(
-    _title: Option<&str>,
-    (x, y, w, h): (i32, i32, i32, i32),
-    out_w: i32,
-    out_h: i32,
-) -> Result<Vec<u8>> {
-    let scale = crate::panel::main_scale();
-    let [x, y, w, h] = [x, y, w, h].map(|points| (points as f32 * scale).round() as i32);
-    capture_scaled_bgra(None, x, y, w, h, out_w, out_h)
-}
-
 #[cfg(target_os = "linux")]
 pub(crate) use platform::{DESKTOP, display_at};
 
-#[cfg(target_os = "linux")]
+/// Windows leaves our own overlays out of every capture.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn capture_without(
     _title: Option<&str>,
     (x, y, w, h): (i32, i32, i32, i32),
